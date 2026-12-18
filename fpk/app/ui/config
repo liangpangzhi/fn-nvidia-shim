@@ -1,0 +1,18 @@
+{
+  ".url": {
+    "fn-nvidia-shim.main": {
+      "title": "NVIDIA 硬解修复",
+      "desc": "飞牛影音硬解修复 / 显卡驱动检测",
+      "icon": "images/icon_{0}.png",
+      "type": "iframe",
+      "protocol": "",
+      "gatewayPrefix": "/app/fn-nvidia-shim",
+      "gatewaySocket": "app.sock",
+      "url": "/app/fn-nvidia-shim",
+      "allUsers": true,
+      "control": {
+        "accessPerm": "editable"
+      }
+    }
+  }
+}

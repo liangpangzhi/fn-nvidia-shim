@@ -1,0 +1,3 @@
+#!/bin/bash
+# Called before upgrade. Nothing to prepare.
+exit 0

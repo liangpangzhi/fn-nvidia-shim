@@ -1,0 +1,86 @@
+#!/bin/bash
+# fn-nvidia-shim: start/stop/status the Web UI (standard fnOS app lifecycle).
+set -u
+
+SELF_DIR="$(cd "$(dirname "$0")" && pwd)"
+TARGET="${TRIM_APPDEST:-}"
+if [ -z "$TARGET" ] || [ ! -d "$TARGET" ]; then
+    TARGET="/var/apps/fn-nvidia-shim/target"
+fi
+VARDIR="${TRIM_PKGVAR:-}"
+if [ -z "$VARDIR" ]; then
+    VARDIR="/var/apps/fn-nvidia-shim/var"
+fi
+PORT="${TRIM_SERVICE_PORT:-18080}"
+PIDFILE="$VARDIR/ui.pid"
+LOGFILE="$VARDIR/ui.log"
+SERVER="$TARGET/server/app.py"
+
+PY=""
+for c in /usr/bin/python3 python3; do
+    if command -v "$c" >/dev/null 2>&1; then PY="$(command -v "$c")"; break; fi
+done
+
+pid_of() {
+    [ -f "$PIDFILE" ] || return 1
+    local p
+    p="$(tr -d '[:space:]' < "$PIDFILE" 2>/dev/null)"
+    [ -n "$p" ] || return 1
+    printf '%s' "$p"
+}
+is_running() {
+    local p
+    p="$(pid_of)" || return 1
+    kill -0 "$p" 2>/dev/null
+}
+
+case "${1:-}" in
+    start)
+        if is_running; then exit 0; fi
+        if [ -z "$PY" ]; then echo "python3 not found" >&2; exit 1; fi
+        if [ ! -f "$SERVER" ]; then echo "server not found: $SERVER" >&2; exit 1; fi
+        mkdir -p "$VARDIR" 2>/dev/null || true
+        rm -f "$TARGET/app.sock" 2>/dev/null || true
+        FNV_APPDIR="$TARGET" FNV_WWW="$TARGET/www/index.html" \
+        FNV_PAYLOAD="$TARGET/bin/fnnv_shim.so" FNV_UI_PORT="$PORT" \
+            nohup "$PY" "$SERVER" >>"$LOGFILE" 2>&1 &
+        echo $! > "$PIDFILE"
+        i=0
+        while [ "$i" -lt 14 ]; do
+            sleep 0.5
+            is_running && exit 0
+            i=$((i + 1))
+        done
+        rm -f "$PIDFILE"
+        echo "UI failed to start; see $LOGFILE" >&2
+        exit 1
+        ;;
+    stop)
+        p="$(pid_of)" 2>/dev/null || true
+        if [ -n "${p:-}" ] && kill -0 "$p" 2>/dev/null; then
+            kill -TERM "$p" 2>/dev/null || true
+            i=0
+            while [ "$i" -lt 12 ]; do
+                kill -0 "$p" 2>/dev/null || break
+                sleep 0.3
+                i=$((i + 1))
+            done
+            kill -0 "$p" 2>/dev/null && kill -KILL "$p" 2>/dev/null || true
+        fi
+        rm -f "$PIDFILE" "$TARGET/app.sock" 2>/dev/null || true
+        exit 0
+        ;;
+    status)
+        if is_running; then exit 0; fi
+        exit 3
+        ;;
+    restart)
+        "$0" stop
+        "$0" start
+        exit $?
+        ;;
+    *)
+        echo "usage: $0 {start|stop|restart|status}" >&2
+        exit 1
+        ;;
+esac

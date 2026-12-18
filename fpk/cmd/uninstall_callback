@@ -1,0 +1,36 @@
+#!/bin/bash
+# fn-nvidia-shim: remove Web UI, payload, deployed shim and restore mediasrv.
+set -u
+
+TAG="[fn-nvidia-shim]"
+HERE="$(cd "$(dirname "$0")" && pwd)"
+echo "$TAG uninstall_callback start"
+
+TARGET="${TRIM_APPDEST:-/var/apps/fn-nvidia-shim/target}"
+if [ -x "$HERE/main" ]; then
+    TRIM_APPDEST="$TARGET" /bin/bash "$HERE/main" stop >/dev/null 2>&1 || true
+fi
+for pf in "${TRIM_PKGVAR:-/var/apps/fn-nvidia-shim/var}/ui.pid" /var/apps/fn-nvidia-shim/var/ui.pid; do
+    if [ -f "$pf" ]; then
+        kill "$(tr -d '[:space:]' < "$pf" 2>/dev/null)" 2>/dev/null || true
+    fi
+done
+
+# legacy v2.0.0 systemd unit (if any)
+systemctl disable --now fnnv-shim-ui.service >/dev/null 2>&1 || true
+rm -f /etc/systemd/system/fnnv-shim-ui.service
+
+rm -f /etc/systemd/system/mediasrv.service.d/10-fnnv-shim.conf
+rm -f /usr/local/lib/fnnv/fnnv_shim.so
+rm -rf /usr/local/lib/fnnv
+rmdir /etc/systemd/system/mediasrv.service.d 2>/dev/null || true
+
+if command -v systemctl >/dev/null 2>&1; then
+    systemctl daemon-reload
+    if systemctl list-unit-files 2>/dev/null | grep -q '^mediasrv\.service'; then
+        systemctl restart mediasrv.service || true
+    fi
+fi
+
+echo "$TAG OK: removed Web UI, payload and shim; mediasrv restored"
+exit 0

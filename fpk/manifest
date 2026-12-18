@@ -1,0 +1,14 @@
+appname                    = fn-nvidia-shim
+version                    = 2.2.0
+display_name               = NVIDIA 硬解修复（飞牛影音）
+desc                       = 带图形界面的飞牛影音 NVIDIA 硬解修复：桌面图标或应用中心「打开」进入面板，检测显卡/驱动/服务状态，确认需要修补后手动一键启动（纯 CUDA 硬解硬编 + 字幕烧录），可随时还原；支持安装/修复正确的 NVIDIA 显卡驱动（580 系列），自带驱动版可离线安装 580.142。
+platform                   = x86
+source                     = thirdparty
+maintainer                 = liang
+distributor                = liang
+desktop_uidir              = ui
+desktop_applaunchname      = fn-nvidia-shim.main
+service_port               = 18080
+checkport                  = false
+ctl_stop                   = true
+disable_authorization_path = true

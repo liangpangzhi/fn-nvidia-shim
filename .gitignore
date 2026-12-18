@@ -1,0 +1,16 @@
+# Local debug scratch, agent memory, caches
+scratch/
+.workbuddy/
+__pycache__/
+*.pyc
+*.pyo
+
+# Build outputs and bundled proprietary driver (distributed via GitHub Releases only)
+/*.fpk
+fpk_src.tgz
+debs/
+fpk/app/driver/
+*.run
+*.ts
+*.raw
+*.log

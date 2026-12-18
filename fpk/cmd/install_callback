@@ -1,0 +1,39 @@
+#!/bin/bash
+# fn-nvidia-shim: install/upgrade hook.
+# Deploys nothing by itself (app.tgz is unpacked by appcenter) and does NOT
+# apply the shim. It only prepares permissions and starts the Web UI so the
+# desktop icon / "open" entry works right after installation.
+set -u
+
+TAG="[fn-nvidia-shim]"
+HERE="$(cd "$(dirname "$0")" && pwd)"
+TARGET="${TRIM_APPDEST:-}"
+if [ -z "$TARGET" ] || [ ! -d "$TARGET" ]; then
+    TARGET="/var/apps/fn-nvidia-shim/target"
+fi
+
+# migrate from v2.0.0 which used a dedicated systemd unit
+if [ -f /etc/systemd/system/fnnv-shim-ui.service ]; then
+    systemctl disable --now fnnv-shim-ui.service >/dev/null 2>&1 || true
+    rm -f /etc/systemd/system/fnnv-shim-ui.service
+    systemctl daemon-reload >/dev/null 2>&1 || true
+fi
+rm -rf /usr/local/lib/fnnv/ui /usr/local/lib/fnnv/payload 2>/dev/null || true
+
+PY=""
+for c in /usr/bin/python3 python3; do
+    if command -v "$c" >/dev/null 2>&1; then PY="$(command -v "$c")"; break; fi
+done
+if [ -z "$PY" ]; then
+    echo "$TAG ERROR: python3 not found" >&2
+    exit 1
+fi
+
+chmod 755 "$TARGET/bin/fnnv_shim.so" 2>/dev/null || true
+chmod 755 "$TARGET/server/app.py" 2>/dev/null || true
+
+# start the Web UI (best effort; the desktop icon starts it on demand too)
+TRIM_APPDEST="$TARGET" /bin/bash "$HERE/main" start >/dev/null 2>&1 || \
+    echo "$TAG WARN: Web UI not started yet; open the desktop icon to start it"
+echo "$TAG OK: Web UI ready (desktop icon / app center open / port 18080); shim not applied automatically"
+exit 0

@@ -1,0 +1,892 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+fn-nvidia-shim Web UI backend.
+
+Serves the management page and exposes a small JSON API:
+  GET  /api/health
+  GET  /api/status
+  POST /api/repair/apply      manually enable the CUDA rewrite shim
+  POST /api/repair/restore    remove the shim, restore stock mediasrv
+  POST /api/driver/install    install the correct NVIDIA driver app
+  POST /api/driver/repair     re-select the 580 driver runtime (repair)
+  GET  /api/task?id=...
+
+Only fixed commands are executed; no user supplied strings reach a shell.
+Runs as root (installed by the fpk as a systemd unit).
+"""
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import uuid
+from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse, parse_qs
+import atexit
+import signal
+import socket
+import socketserver
+
+APP_NAME = "fn-nvidia-shim"
+APP_VERSION = "2.2.0"
+UI_DIR = os.path.dirname(os.path.abspath(__file__))
+
+ROOT = os.environ.get("FNV_ROOT", "").rstrip("/\\")
+
+
+def P(*parts):
+    """Absolute target path, optionally rooted under FNV_ROOT for tests."""
+    rel = "/".join(str(p).strip("/") for p in parts)
+    if not ROOT:
+        return "/" + rel
+    return os.path.join(ROOT, *rel.split("/"))
+
+
+# ---------------------------------------------------------------- paths
+_HERE = os.path.dirname(os.path.abspath(__file__))
+if os.environ.get("FNV_APPDIR"):
+    TARGET_DIR = os.environ["FNV_APPDIR"]
+elif ROOT:
+    TARGET_DIR = P("vol1/@appcenter/fn-nvidia-shim")
+else:
+    TARGET_DIR = "/var/apps/fn-nvidia-shim/target"
+
+
+def _first_file(paths):
+    for item in paths:
+        if item and os.path.isfile(item):
+            return item
+    return paths[-1] if paths else ""
+
+
+LIB_DIR = P("usr/local/lib/fnnv")
+PAYLOAD = _first_file([
+    os.environ.get("FNV_PAYLOAD", ""),
+    os.path.join(TARGET_DIR, "bin", "fnnv_shim.so"),
+    os.path.join(_HERE, "..", "bin", "fnnv_shim.so"),
+    os.path.join(LIB_DIR, "payload", "fnnv_shim.so"),
+])
+ACTIVE_SO = os.path.join(LIB_DIR, "fnnv_shim.so")
+DROPIN_DIR = P("etc/systemd/system/mediasrv.service.d")
+DROPIN = os.path.join(DROPIN_DIR, "10-fnnv-shim.conf")
+MEDIASRV_LOG = P("usr/trim/logs/mediasrv.log")
+APPCENTER_CLI = P("usr/trim/bin/appcenter-cli")
+
+DRIVER_APP = "Nvidia-Driver-580"
+DRIVER_MAJOR = 580
+DRIVER_SWITCH_CANDIDATES = [
+    P("vol1/@appcenter/Nvidia-Driver-580/nvidia-runtime-switch"),
+    P("var/apps/Nvidia-Driver-580/target/nvidia-runtime-switch"),
+]
+
+DROPIN_BODY = (
+    "[Service]\n"
+    'Environment="LD_PRELOAD=/usr/local/lib/fnnv/fnnv_shim.so"\n'
+    'Environment="FN_SHIM_MODE=rewrite"\n'
+    'Environment="FN_SHIM_SWO=1"\n'
+)
+
+# ---------------------------------------------------------------- helpers
+
+
+def md5_file(path):
+    import hashlib
+    try:
+        h = hashlib.md5()
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(65536), b""):
+                h.update(chunk)
+        return h.hexdigest()
+    except Exception:
+        return ""
+
+
+def read_text(path, limit=None):
+    try:
+        with open(path, "rb") as f:
+            if limit:
+                try:
+                    f.seek(-limit, os.SEEK_END)
+                except OSError:
+                    f.seek(0)
+            return f.read().decode("utf-8", "replace")
+    except Exception:
+        return ""
+
+
+def driver_switch_path():
+    for p in DRIVER_SWITCH_CANDIDATES:
+        if os.path.isfile(p):
+            return p
+    return None
+
+
+def sh(cmd, timeout=60):
+    """Run a fixed command; returns (rc, stdout, stderr)."""
+    mock = os.environ.get("FNV_MOCK_FILE")
+    if mock:
+        logf = os.environ.get("FNV_MOCK_LOG")
+        if logf:
+            try:
+                with open(logf, "a", encoding="utf-8") as lf:
+                    lf.write(cmd + "\n")
+            except Exception:
+                pass
+        try:
+            with open(mock, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception as exc:
+            return 127, "", "mock load error: %s" % exc
+        for rule in data.get("rules", []):
+            if rule.get("match", "") in cmd:
+                cond = rule.get("when_file_exists")
+                if cond:
+                    cond_path = cond if os.path.isabs(cond) else P(cond)
+                    if not os.path.exists(cond_path):
+                        continue
+                for rel in rule.get("touch", []) or []:
+                    try:
+                        tpath = rel if os.path.isabs(rel) else P(rel)
+                        os.makedirs(os.path.dirname(tpath), exist_ok=True)
+                        with open(tpath, "w", encoding="utf-8") as tf:
+                            tf.write("1")
+                    except Exception:
+                        pass
+                return int(rule.get("rc", 0)), rule.get("out", ""), rule.get("err", "")
+        return 127, "", "[mock] no rule for: " + cmd
+    try:
+        p = subprocess.run(
+            cmd, shell=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            timeout=timeout,
+        )
+        return (
+            p.returncode,
+            p.stdout.decode("utf-8", "replace"),
+            p.stderr.decode("utf-8", "replace"),
+        )
+    except subprocess.TimeoutExpired:
+        return 124, "", "timeout after %ss: %s" % (timeout, cmd)
+    except Exception as exc:
+        return 127, "", str(exc)
+
+
+def clean_output(text, limit=1600):
+    text = (text or "").replace("\r", "\n")
+    lines = [ln.rstrip() for ln in text.split("\n") if ln.strip()]
+    out = "\n".join(lines)
+    if len(out) > limit:
+        out = out[:limit] + "\n... (截断)"
+    return out
+
+
+def _is_active(unit):
+    rc, out, err = sh("systemctl is-active %s" % unit, timeout=10)
+    val = (out or err).strip().splitlines()
+    return (val[-1].strip() if val else "unknown") == "active"
+
+
+def _main_pid(unit):
+    rc, out, err = sh("systemctl show -p MainPID --value %s" % unit, timeout=10)
+    try:
+        return int(out.strip().splitlines()[0])
+    except Exception:
+        return 0
+
+
+def _unit_exists(unit_file):
+    rc, out, err = sh("systemctl cat %s" % unit_file, timeout=10)
+    return rc == 0 and bool((out or "").strip())
+
+
+def _proc_loaded(pid):
+    """True/False if /proc is readable, None when unknown (non-Linux/mock)."""
+    if not pid:
+        return False
+    maps = "/proc/%d/maps" % pid
+    if not os.path.exists(maps):
+        return None
+    try:
+        with open(maps, "r", errors="ignore") as f:
+            return "fnnv_shim.so" in f.read()
+    except Exception:
+        return None
+
+
+def _gpu_info():
+    rc, out, err = sh(
+        "nvidia-smi --query-gpu=name,driver_version,memory.total,memory.used,"
+        "utilization.gpu --format=csv,noheader", timeout=20)
+    info = {
+        "found": False, "name": "", "driver_version": "", "driver_major": 0,
+        "memory_total": "", "memory_used": "", "utilization": "", "error": "",
+    }
+    if rc != 0 or not out.strip():
+        info["error"] = clean_output(err or out or "nvidia-smi 未返回数据", 300)
+        return info
+    line = out.strip().splitlines()[0]
+    parts = [x.strip() for x in line.split(",")]
+    if len(parts) < 2 or not parts[0]:
+        info["error"] = "nvidia-smi 输出无法解析: " + line[:200]
+        return info
+    info.update({
+        "found": True,
+        "name": parts[0],
+        "driver_version": parts[1],
+        "memory_total": parts[2] if len(parts) > 2 else "",
+        "memory_used": parts[3] if len(parts) > 3 else "",
+        "utilization": parts[4] if len(parts) > 4 else "",
+    })
+    try:
+        info["driver_major"] = int(parts[1].split(".")[0])
+    except Exception:
+        info["driver_major"] = 0
+    return info
+
+
+def _hw_present():
+    base = P("sys/bus/pci/devices")
+    if os.path.isdir(base):
+        try:
+            for name in os.listdir(base):
+                vendor = read_text(os.path.join(base, name, "vendor")).strip().lower()
+                if vendor == "0x10de":
+                    return True
+            return False
+        except Exception:
+            pass
+    rc, out, err = sh("lspci -nn", timeout=15)
+    txt = (out or "").lower()
+    return ("10de" in txt) or ("nvidia" in txt)
+
+
+def _session_errors():
+    """Errors emitted by mediasrv since its latest 'version x.y.z' startup."""
+    tail = read_text(MEDIASRV_LOG, limit=300000)
+    lines = tail.splitlines()
+    start = 0
+    for i, ln in enumerate(lines):
+        if re.search(r"\[info\]\s+version\s+\d+\.\d+\.\d+", ln):
+            start = i
+    session = lines[start:]
+    errs = [
+        ln.strip() for ln in session
+        if re.search(r"\[error\]|errno -\d+|\babort\b|abort,|Vulkan.*fail|CUDA_ERROR", ln, re.I)
+    ]
+    return {
+        "session_error_count": len(errs),
+        "last_error": errs[-1][:300] if errs else "",
+        "session_lines": len(session),
+    }
+
+
+def _mediasrv_version():
+    tail = read_text(MEDIASRV_LOG, limit=12000)
+    m = re.findall(r"\[info\]\s+version\s+(\d+\.\d+\.\d+)", tail)
+    return m[-1] if m else ""
+
+
+def _bundled_driver_info():
+    """Driver installer (.run) shipped inside this package, if any."""
+    paths = []
+    envp = os.environ.get("FNV_DRIVER_RUN", "")
+    if envp:
+        paths.append(envp)
+    bases = [
+        os.path.join(TARGET_DIR, "driver"),
+        os.path.join(_HERE, "..", "driver"),
+        os.path.join(LIB_DIR, "driver"),
+    ]
+    for base in bases:
+        try:
+            for name in sorted(os.listdir(base)):
+                if name.endswith(".run"):
+                    paths.append(os.path.join(base, name))
+        except Exception:
+            pass
+    for item in paths:
+        if os.path.isfile(item):
+            m = re.search(r"NVIDIA-Linux-x86_64-([0-9.]+)\.run$", os.path.basename(item))
+            return {
+                "available": True,
+                "path": item,
+                "version": m.group(1) if m else "",
+                "size": os.path.getsize(item),
+            }
+    return {"available": False, "path": "", "version": "", "size": 0}
+
+
+def detect():
+    gpu = _gpu_info()
+    hw = _hw_present() if not gpu["found"] else True
+
+    switch = driver_switch_path()
+    app_installed = os.path.isdir(P("var/apps", DRIVER_APP)) or os.path.isdir(
+        P("vol1/@appcenter", DRIVER_APP))
+
+    if gpu["found"]:
+        if gpu["driver_major"] == DRIVER_MAJOR:
+            d_status, d_msg, d_action = "ok", "驱动正常（%s）" % gpu["driver_version"], "none"
+        else:
+            d_status = "mismatch"
+            d_msg = "显卡当前驱动版本 %s 不匹配，需切换到 %d.xx" % (
+                gpu["driver_version"], DRIVER_MAJOR)
+            d_action = "repair"
+    elif app_installed:
+        d_status, d_msg, d_action = "broken", "驱动应用已安装但未正常工作（nvidia-smi 不可用）", "repair"
+    elif hw:
+        d_status, d_msg, d_action = "missing", "检测到 NVIDIA 显卡，但驱动尚未安装", "install"
+    else:
+        d_status, d_msg, d_action = "no_gpu", "未检测到 NVIDIA 显卡", "none"
+
+    if d_status in ("broken", "mismatch") and not switch:
+        d_action = "install"
+
+    bundled = _bundled_driver_info()
+    driver = {
+        "target_app": DRIVER_APP,
+        "target_major": DRIVER_MAJOR,
+        "app_installed": bool(app_installed),
+        "switch_available": bool(switch),
+        "status": d_status,
+        "message": d_msg,
+        "action": d_action,
+        "bundled": bundled["available"],
+        "bundled_version": bundled["version"],
+        "bundled_path": bundled["path"],
+    }
+
+    mediasrv = {
+        "exists": _unit_exists("mediasrv.service"),
+        "active": _is_active("mediasrv"),
+        "pid": _main_pid("mediasrv"),
+        "version": _mediasrv_version(),
+    }
+
+    payload_exists = os.path.isfile(PAYLOAD)
+    active_exists = os.path.isfile(ACTIVE_SO)
+    dropin_exists = os.path.isfile(DROPIN)
+    dropin_text = read_text(DROPIN) if dropin_exists else ""
+    dropin_ok = bool(dropin_exists and "LD_PRELOAD" in dropin_text and "fnnv_shim.so" in dropin_text)
+    loaded = _proc_loaded(mediasrv["pid"]) if mediasrv["active"] else False
+
+    shim = {
+        "payload_exists": payload_exists,
+        "payload_md5": md5_file(PAYLOAD) if payload_exists else "",
+        "active_exists": active_exists,
+        "active_md5": md5_file(ACTIVE_SO) if active_exists else "",
+        "dropin_exists": dropin_exists,
+        "dropin_ok": dropin_ok,
+        "process_loaded": loaded,
+        "process_check_skipped": loaded is None,
+        "active_path": ACTIVE_SO,
+        "dropin_path": DROPIN,
+        "payload_path": PAYLOAD,
+    }
+
+    logs = _session_errors()
+
+    # ---- verdict ------------------------------------------------------
+    ver = {
+        "code": "unknown", "title": "", "message": "",
+        "repair_needed": False, "can_apply": False, "can_restore": False,
+        "can_driver_install": False, "can_driver_repair": False,
+    }
+    if not mediasrv["exists"]:
+        ver.update(code="unsupported", title="不适用",
+                   message="未找到 mediasrv.service，本机不是受支持的飞牛影音环境。")
+    elif not gpu["found"] and not hw:
+        ver.update(code="no_gpu", title="无需修补",
+                   message="未检测到 NVIDIA 显卡，飞牛影音硬件转码修复不适用。")
+        if d_action == "install":
+            ver["can_driver_install"] = True
+    elif d_status != "ok":
+        ver.update(code="driver_required", title="请先安装/修复显卡驱动",
+                   message=d_msg + "。安装正确驱动（%s）后再启动修补。" % DRIVER_APP,
+                   can_driver_install=(d_action == "install"),
+                   can_driver_repair=(d_action == "repair"))
+    else:
+        # GPU + driver ready
+        if shim["dropin_ok"] and shim["active_exists"] and loaded is not False:
+            ver.update(code="patched", title="修复层已生效，无需修补",
+                       message="飞牛影音转码已走 GPU 硬解/硬编链路。如要恢复系统默认行为可点击“停止修补并还原”。",
+                       can_restore=True)
+        elif shim["dropin_exists"] or shim["active_exists"]:
+            ver.update(code="incomplete", title="检测到需要修补（修复层未生效）",
+                       message="修复层文件或配置不完整，或 mediasrv 未加载修复层，请点击“启动修补”修复并重启服务。",
+                       repair_needed=True, can_apply=True, can_restore=True)
+        else:
+            ver.update(code="needs_repair", title="检测完成：需要修补",
+                       message="检测到 NVIDIA 显卡与正常驱动，但飞牛影音尚未启用硬解修复层。"
+                               "点击“启动修补”手动应用（全程只改写转码滤镜链，不改动系统文件）。",
+                       repair_needed=True, can_apply=True)
+
+    if ver["code"] not in ("no_gpu", "unsupported"):
+        if d_status == "missing":
+            ver["can_driver_install"] = True
+        elif d_status in ("broken", "mismatch"):
+            ver["can_driver_repair"] = True
+
+    return {
+        "ok": True,
+        "name": APP_NAME,
+        "version": APP_VERSION,
+        "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "gpu": gpu,
+        "hw_present": bool(hw),
+        "driver": driver,
+        "bundled_driver": bundled,
+        "mediasrv": mediasrv,
+        "shim": shim,
+        "logs": logs,
+        "verdict": ver,
+    }
+
+
+# ---------------------------------------------------------------- tasks
+TASKS = {}
+TASKS_ORDER = []
+TASKS_LOCK = threading.Lock()
+CURRENT = {"id": None}
+
+
+class Task(object):
+    def __init__(self, kind):
+        self.id = uuid.uuid4().hex[:10]
+        self.kind = kind
+        self.status = "running"
+        self.log = []
+        self.error = ""
+        self.started_at = time.time()
+        self.finished_at = None
+        self.lock = threading.Lock()
+
+    def add(self, line):
+        stamp = datetime.now().strftime("%H:%M:%S")
+        with self.lock:
+            for part in str(line).splitlines() or [""]:
+                self.log.append("[%s] %s" % (stamp, part))
+
+    def snapshot(self):
+        with self.lock:
+            return {
+                "id": self.id, "kind": self.kind, "status": self.status,
+                "log": list(self.log), "error": self.error,
+                "started_at": self.started_at,
+                "finished_at": self.finished_at,
+                "running": self.status == "running",
+            }
+
+
+def start_task(kind, fn):
+    with TASKS_LOCK:
+        cur = CURRENT["id"]
+        if cur and TASKS.get(cur) and TASKS[cur].status == "running":
+            return None
+        t = Task(kind)
+        TASKS[t.id] = t
+        TASKS_ORDER.append(t.id)
+        if len(TASKS_ORDER) > 30:
+            old = TASKS_ORDER.pop(0)
+            TASKS.pop(old, None)
+        CURRENT["id"] = t.id
+
+    def runner():
+        t.add("任务开始：%s" % kind)
+        try:
+            fn(t)
+            if t.status == "running":
+                t.status = "success"
+                t.add("任务完成")
+        except Exception as exc:
+            t.status = "failed"
+            t.error = str(exc)
+            t.add("任务失败：%s" % exc)
+        finally:
+            t.finished_at = time.time()
+
+    threading.Thread(target=runner, daemon=True).start()
+    return t.id
+
+
+def _wait_mediasrv(t, expect_loaded, timeout=15):
+    t0 = time.time()
+    last_report = 0.0
+    state = {}
+    while True:
+        active = _is_active("mediasrv")
+        pid = _main_pid("mediasrv")
+        loaded = _proc_loaded(pid) if active else False
+        state = {"active": active, "pid": pid, "loaded": loaded}
+        if expect_loaded:
+            ok_loaded = loaded is not False
+        else:
+            ok_loaded = loaded is not True
+        elapsed = time.time() - t0
+        if active and ok_loaded and elapsed >= 1.6:
+            return True, state
+        if elapsed >= timeout:
+            return False, state
+        if elapsed - last_report >= 3.0:
+            last_report = elapsed
+            t.add("等待 mediasrv %s ... active=%s pid=%s loaded=%s" % (
+                "加载修复层" if expect_loaded else "卸载修复层",
+                active, pid, {True: "是", False: "否", None: "未知"}[loaded]))
+        time.sleep(0.6)
+
+
+# ---------------------------------------------------------------- actions
+def action_apply(t):
+    if not os.path.isfile(PAYLOAD):
+        raise RuntimeError("修复文件缺失：%s（请重新安装本应用）" % PAYLOAD)
+    if not _unit_exists("mediasrv.service"):
+        raise RuntimeError("未找到 mediasrv.service，无法修补")
+
+    os.makedirs(LIB_DIR, exist_ok=True)
+    shutil.copyfile(PAYLOAD, ACTIVE_SO)
+    os.chmod(ACTIVE_SO, 0o755)
+    t.add("已部署修复层：%s (md5=%s)" % (ACTIVE_SO, md5_file(ACTIVE_SO)))
+
+    os.makedirs(DROPIN_DIR, exist_ok=True)
+    with open(DROPIN, "w", encoding="utf-8") as f:
+        f.write(DROPIN_BODY)
+    t.add("已写入启动配置：%s" % DROPIN)
+
+    sh("systemctl daemon-reload", timeout=30)
+    t.add("正在重启 mediasrv.service ...")
+    rc, out, err = sh("systemctl restart mediasrv.service", timeout=60)
+    if rc != 0:
+        t.add("重启命令返回 %s：%s" % (rc, clean_output(out + err, 400)))
+
+    ok, state = _wait_mediasrv(t, expect_loaded=True, timeout=16)
+    if ok:
+        t.add("mediasrv 已加载修复层：active=%s pid=%s loaded=%s" % (
+            state.get("active"), state.get("pid"), state.get("loaded")))
+        return
+    # rollback
+    t.add("修补未生效，开始回滚：active=%s pid=%s loaded=%s" % (
+        state.get("active"), state.get("pid"), state.get("loaded")))
+    try:
+        if os.path.exists(DROPIN):
+            os.remove(DROPIN)
+        if os.path.exists(ACTIVE_SO):
+            os.remove(ACTIVE_SO)
+        sh("systemctl daemon-reload", timeout=30)
+        sh("systemctl restart mediasrv.service", timeout=60)
+        time.sleep(2)
+    except Exception:
+        pass
+    raise RuntimeError("修复层未能生效（mediasrv 未加载 fnnv_shim.so），已自动回滚")
+
+
+def action_restore(t):
+    removed = []
+    if os.path.exists(DROPIN):
+        os.remove(DROPIN)
+        removed.append(DROPIN)
+    if os.path.exists(ACTIVE_SO):
+        os.remove(ACTIVE_SO)
+        removed.append(ACTIVE_SO)
+    if not removed:
+        t.add("未发现已部署的修复层，无需还原")
+    else:
+        t.add("已移除：" + "，".join(removed))
+    sh("systemctl daemon-reload", timeout=30)
+    t.add("正在重启 mediasrv.service ...")
+    sh("systemctl restart mediasrv.service", timeout=60)
+    ok, state = _wait_mediasrv(t, expect_loaded=False, timeout=16)
+    if not ok:
+        raise RuntimeError("还原后 mediasrv 状态异常：active=%s pid=%s loaded=%s" % (
+            state.get("active"), state.get("pid"), state.get("loaded")))
+    t.add("已还原系统默认转码链路：active=%s pid=%s loaded=%s" % (
+        state.get("active"), state.get("pid"), state.get("loaded")))
+
+
+def _start_core_services(t):
+    for svc in ("resmon_service", "mediasrv"):
+        rc, out, err = sh("systemctl start %s" % svc, timeout=30)
+        t.add("systemctl start %s -> rc=%s" % (svc, rc))
+
+
+def _verify_driver(t):
+    gpu = _gpu_info()
+    if gpu["found"] and gpu["driver_major"] == DRIVER_MAJOR:
+        t.add("驱动验证通过：%s / %s" % (gpu["name"], gpu["driver_version"]))
+        return True
+    t.add("驱动验证未通过：%s" % (gpu["error"] or gpu["driver_version"] or "未知"))
+    return False
+
+
+def _install_bundled_driver(t, info):
+    """Install the NVIDIA userspace driver from the bundled .run (offline)."""
+    path = info.get("path", "")
+    ver = info.get("version", "")
+    if not path or not os.path.isfile(path):
+        raise RuntimeError("内置驱动安装文件不存在：%s" % path)
+    t.add("使用安装包内置驱动：NVIDIA %s（%s，%.1f MB，离线安装）" % (
+        ver or "580", path, info.get("size", 0) / 1048576.0))
+    t.add("停止 mediasrv / resmon_service ...")
+    sh("systemctl stop mediasrv.service", timeout=30)
+    sh("systemctl stop resmon_service.service", timeout=30)
+    t.add("清理旧用户态驱动包（忽略失败）...")
+    sh("dpkg -r nvidia-driver-lib-trim", timeout=120)
+    t.add("执行静默安装（--no-kernel-modules -s），可能需要 1-3 分钟 ...")
+    rc, out, err = sh('sh "%s" --no-kernel-modules -s' % path, timeout=1200)
+    tail = clean_output(out + "\n" + err, 1400)
+    if tail:
+        t.add(tail)
+    t.add("安装命令返回码：%s" % rc)
+
+    kernel = sh("uname -r", timeout=15)[1].strip().splitlines()
+    if kernel:
+        alt_dir = P("usr/lib/modules_trim", kernel[0], "alternatives")
+        try:
+            os.makedirs(alt_dir, exist_ok=True)
+            link = os.path.join(alt_dir, "nvidia-gpu")
+            if os.path.lexists(link):
+                os.unlink(link)
+            os.symlink("../nvidia-gpu-proprietary", link)
+            t.add("模块运行时链接已设置为 580：%s -> ../nvidia-gpu-proprietary" % link)
+        except Exception as exc:
+            t.add("设置模块运行时链接失败（可忽略）：%s" % exc)
+    for cmd in ("depmod -a", "modprobe nvidia", "modprobe nvidia_modeset",
+                "modprobe nvidia_uvm", "modprobe nvidia_drm"):
+        sh(cmd, timeout=90)
+    t.add("启动 mediasrv / resmon_service ...")
+    sh("systemctl start resmon_service.service", timeout=30)
+    sh("systemctl start mediasrv.service", timeout=30)
+    time.sleep(1.0)
+    if _verify_driver(t):
+        return
+    raise RuntimeError("内置驱动安装后 nvidia-smi 校验未通过（安装返回码 %s）" % rc)
+
+
+def action_driver_install(t):
+    bundle = _bundled_driver_info()
+    if bundle["available"]:
+        t.add("检测到安装包内置驱动，优先离线安装")
+        _install_bundled_driver(t, bundle)
+        return
+    t.add("开始安装显卡驱动应用：%s" % DRIVER_APP)
+    rc, out, err = sh("%s install %s" % (APPCENTER_CLI, DRIVER_APP), timeout=600)
+    msg = clean_output(out + "\n" + err, 1200)
+    if msg:
+        t.add(msg)
+    t.add("安装命令返回码：%s" % rc)
+    switch = driver_switch_path()
+    if switch:
+        t.add("确保运行时切换为 %d.xx ..." % DRIVER_MAJOR)
+        rc2, out2, err2 = sh('%s %d' % (switch, DRIVER_MAJOR), timeout=300)
+        msg2 = clean_output(out2 + "\n" + err2, 800)
+        if msg2:
+            t.add(msg2)
+        _start_core_services(t)
+    if _verify_driver(t):
+        return
+    if rc != 0:
+        raise RuntimeError("显卡驱动安装失败（返回码 %s），请检查应用中心或网络" % rc)
+    raise RuntimeError("驱动命令已执行，但 nvidia-smi 仍不可用，请稍后重新检测")
+
+
+def action_driver_repair(t):
+    switch = driver_switch_path()
+    if not switch:
+        bundle = _bundled_driver_info()
+        if bundle["available"]:
+            t.add("未找到官方切换脚本，改用安装包内置驱动重装")
+            _install_bundled_driver(t, bundle)
+            return
+        raise RuntimeError("未找到驱动切换脚本（%s 未安装）且无内置驱动，请先安装驱动应用" % DRIVER_APP)
+    t.add("切换/修复驱动运行时：%d.xx（%s）" % (DRIVER_MAJOR, switch))
+    rc, out, err = sh("%s %d" % (switch, DRIVER_MAJOR), timeout=300)
+    msg = clean_output(out + "\n" + err, 1200)
+    if msg:
+        t.add(msg)
+    t.add("切换命令返回码：%s" % rc)
+    _start_core_services(t)
+    if _verify_driver(t):
+        return
+    raise RuntimeError("驱动修复未通过验证（nvidia-smi 仍不可用），请查看任务日志")
+
+
+# ---------------------------------------------------------------- http
+PREFIX = "/app/fn-nvidia-shim"
+
+
+def _strip_prefix(path):
+    if path == PREFIX:
+        return "/"
+    if path.startswith(PREFIX + "/"):
+        return path[len(PREFIX):]
+    return path
+
+
+INDEX_HTML = _first_file([
+    os.environ.get("FNV_WWW", ""),
+    os.path.join(TARGET_DIR, "www", "index.html"),
+    os.path.join(_HERE, "..", "www", "index.html"),
+    os.path.join(UI_DIR, "index.html"),
+])
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "fnnv-shim-ui/" + APP_VERSION
+
+    def log_message(self, fmt, *args):
+        sys.stderr.write("%s %s\n" % (self.log_date_time_string(), fmt % args))
+
+    def address_string(self):
+        try:
+            host = self.client_address[0]
+            if host:
+                return host
+        except Exception:
+            pass
+        return "local"
+
+    def _send(self, code, body, ctype="application/json; charset=utf-8"):
+        data = body if isinstance(body, bytes) else body.encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        try:
+            self.wfile.write(data)
+        except Exception:
+            pass
+
+    def _json(self, obj, code=200):
+        self._send(code, json.dumps(obj, ensure_ascii=False))
+
+    def do_GET(self):
+        parsed = urlparse(self.path)
+        path = _strip_prefix(parsed.path)
+        try:
+            if path in ("/", "/index.html"):
+                html = read_text(INDEX_HTML)
+                if not html:
+                    self._send(500, "UI file missing", "text/plain; charset=utf-8")
+                else:
+                    self._send(200, html, "text/html; charset=utf-8")
+                return
+            if path == "/api/health":
+                self._json({"ok": True, "name": APP_NAME, "version": APP_VERSION})
+                return
+            if path == "/api/status":
+                self._json(detect())
+                return
+            if path == "/api/task":
+                qs = parse_qs(parsed.query)
+                tid = (qs.get("id") or [""])[0]
+                with TASKS_LOCK:
+                    t = TASKS.get(tid)
+                if not t:
+                    self._json({"ok": False, "error": "task not found"}, 404)
+                else:
+                    snap = t.snapshot()
+                    snap["ok"] = True
+                    self._json(snap)
+                return
+            self._json({"ok": False, "error": "not found"}, 404)
+        except Exception as exc:
+            self._json({"ok": False, "error": str(exc)}, 500)
+
+    def do_POST(self):
+        parsed = urlparse(self.path)
+        if self.headers.get("X-FNNV", "") != "1":
+            self._json({"ok": False, "error": "missing X-FNNV header"}, 403)
+            return
+        # drain body (optional json)
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+            if length > 0:
+                self.rfile.read(min(length, 65536))
+        except Exception:
+            pass
+        routes = {
+            "/api/repair/apply": ("repair_apply", action_apply),
+            "/api/repair/restore": ("repair_restore", action_restore),
+            "/api/driver/install": ("driver_install", action_driver_install),
+            "/api/driver/repair": ("driver_repair", action_driver_repair),
+        }
+        item = routes.get(_strip_prefix(parsed.path))
+        if not item:
+            self._json({"ok": False, "error": "not found"}, 404)
+            return
+        kind, fn = item
+        tid = start_task(kind, fn)
+        if not tid:
+            self._json({"ok": False, "error": "已有任务正在运行，请等待完成"}, 409)
+            return
+        self._json({"ok": True, "task_id": tid})
+
+
+def main():
+    host = os.environ.get("FNV_UI_HOST", "0.0.0.0")
+    port = int(os.environ.get("FNV_UI_PORT", "18080"))
+    for i, a in enumerate(sys.argv):
+        if a == "--port" and i + 1 < len(sys.argv):
+            port = int(sys.argv[i + 1])
+        if a == "--host" and i + 1 < len(sys.argv):
+            host = sys.argv[i + 1]
+
+    sock_path = os.environ.get("FNV_SOCKET")
+    if sock_path is None:
+        sock_path = "" if ROOT else os.path.join(TARGET_DIR, "app.sock")
+
+    def _cleanup():
+        if sock_path:
+            try:
+                if os.path.exists(sock_path):
+                    os.unlink(sock_path)
+            except Exception:
+                pass
+
+    def _on_term(signum, frame):
+        raise SystemExit(0)
+
+    atexit.register(_cleanup)
+    try:
+        signal.signal(signal.SIGTERM, _on_term)
+        signal.signal(signal.SIGINT, _on_term)
+    except Exception:
+        pass
+
+    ThreadingHTTPServer.allow_reuse_address = True
+    httpd = ThreadingHTTPServer((host, port), Handler)
+    sys.stderr.write("%s %s listening on %s:%s, prefix=%s (root=%s)\n" % (
+        APP_NAME, APP_VERSION, host, port, PREFIX, ROOT or "/"))
+
+    if sock_path and hasattr(socket, "AF_UNIX"):
+        try:
+            os.makedirs(os.path.dirname(sock_path), exist_ok=True)
+            if os.path.exists(sock_path):
+                os.unlink(sock_path)
+
+            class UnixHTTPServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+                daemon_threads = True
+                allow_reuse_address = True
+
+            unix_srv = UnixHTTPServer(sock_path, Handler)
+            unix_srv.server_name = "localhost"
+            unix_srv.server_port = port
+            os.chmod(sock_path, 0o666)
+            threading.Thread(target=unix_srv.serve_forever, daemon=True).start()
+            sys.stderr.write("also listening on unix:%s\n" % sock_path)
+        except Exception as exc:
+            sys.stderr.write("unix socket failed: %s\n" % exc)
+
+    sys.stderr.flush()
+    try:
+        httpd.serve_forever()
+    except (KeyboardInterrupt, SystemExit):
+        pass
+
+
+if __name__ == "__main__":
+    main()

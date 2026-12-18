@@ -1,0 +1,3 @@
+#!/bin/bash
+# Called before uninstallation.
+exit 0

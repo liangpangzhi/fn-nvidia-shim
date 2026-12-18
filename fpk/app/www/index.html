@@ -1,0 +1,531 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>飞牛影音 NVIDIA 硬解修复</title>
+<style>
+  :root {
+    --bg: #0b1220;
+    --bg2: #0f1a2e;
+    --card: rgba(255,255,255,.045);
+    --card-border: rgba(255,255,255,.09);
+    --text: #e8eef8;
+    --muted: #8ea1bd;
+    --green: #76b900;
+    --green-soft: rgba(118,185,0,.14);
+    --amber: #f5a524;
+    --amber-soft: rgba(245,165,36,.14);
+    --red: #ff5d5d;
+    --red-soft: rgba(255,93,93,.14);
+    --blue: #4aa8ff;
+    --blue-soft: rgba(74,168,255,.14);
+    --radius: 16px;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; }
+  body {
+    background:
+      radial-gradient(1200px 600px at 85% -10%, rgba(118,185,0,.12), transparent 60%),
+      radial-gradient(900px 500px at -10% 20%, rgba(74,168,255,.10), transparent 60%),
+      linear-gradient(180deg, var(--bg), var(--bg2));
+    color: var(--text);
+    font-family: "PingFang SC", "Microsoft YaHei", "Noto Sans SC", system-ui, -apple-system, sans-serif;
+    min-height: 100vh;
+    line-height: 1.55;
+  }
+  .wrap { max-width: 1080px; margin: 0 auto; padding: 28px 20px 60px; }
+
+  header { display: flex; align-items: center; gap: 14px; margin-bottom: 22px; flex-wrap: wrap; }
+  .logo {
+    width: 46px; height: 46px; border-radius: 12px; flex: none;
+    background: linear-gradient(135deg, #96e000, #5c9400);
+    display: grid; place-items: center; color: #0b1220; font-weight: 900; font-size: 24px;
+    box-shadow: 0 6px 22px rgba(118,185,0,.35);
+  }
+  .brand h1 { font-size: 20px; margin: 0; letter-spacing: .3px; }
+  .brand p { margin: 2px 0 0; color: var(--muted); font-size: 13px; }
+  .spacer { flex: 1; }
+  .chip {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 4px 10px; border-radius: 999px; font-size: 12px;
+    border: 1px solid var(--card-border); color: var(--muted);
+    background: rgba(255,255,255,.03); white-space: nowrap;
+  }
+  .chip .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--muted); }
+  .chip.ok .dot { background: var(--green); }
+  .chip.bad .dot { background: var(--red); }
+  .chip.warn .dot { background: var(--amber); }
+
+  button {
+    font: inherit; cursor: pointer; border-radius: 10px; border: 1px solid transparent;
+    padding: 9px 16px; font-size: 14px; font-weight: 600; transition: .15s ease;
+    display: inline-flex; align-items: center; gap: 8px;
+  }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  .btn-primary { background: linear-gradient(135deg, #8fd400, #69a600); color: #0b1220; }
+  .btn-primary:hover:not(:disabled) { filter: brightness(1.08); }
+  .btn-ghost { background: rgba(255,255,255,.06); color: var(--text); border-color: var(--card-border); }
+  .btn-ghost:hover:not(:disabled) { background: rgba(255,255,255,.11); }
+  .btn-danger { background: var(--red-soft); color: #ffb3b3; border-color: rgba(255,93,93,.35); }
+  .btn-danger:hover:not(:disabled) { background: rgba(255,93,93,.22); }
+  .btn-blue { background: var(--blue-soft); color: #bfe0ff; border-color: rgba(74,168,255,.35); }
+  .btn-blue:hover:not(:disabled) { background: rgba(74,168,255,.22); }
+  .btn-sm { padding: 5px 10px; font-size: 12px; border-radius: 8px; }
+
+  .verdict {
+    border-radius: var(--radius); padding: 20px 22px; margin-bottom: 18px;
+    border: 1px solid var(--card-border); background: var(--card);
+    display: flex; align-items: flex-start; gap: 16px; flex-wrap: wrap;
+  }
+  .verdict .vicon {
+    width: 44px; height: 44px; border-radius: 12px; flex: none; display: grid; place-items: center;
+    font-size: 22px; background: rgba(255,255,255,.06);
+  }
+  .verdict .vbody { flex: 1; min-width: 240px; }
+  .verdict .vtitle { font-size: 18px; font-weight: 700; margin: 2px 0 4px; }
+  .verdict .vmsg { color: var(--muted); font-size: 14px; margin: 0; }
+  .verdict .vactions { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 12px; }
+  .verdict.good { border-color: rgba(118,185,0,.4); background: linear-gradient(135deg, rgba(118,185,0,.14), rgba(118,185,0,.04)); }
+  .verdict.good .vicon { background: var(--green-soft); color: var(--green); }
+  .verdict.warn { border-color: rgba(245,165,36,.4); background: linear-gradient(135deg, rgba(245,165,36,.12), rgba(245,165,36,.03)); }
+  .verdict.warn .vicon { background: var(--amber-soft); color: var(--amber); }
+  .verdict.danger { border-color: rgba(255,93,93,.4); background: linear-gradient(135deg, rgba(255,93,93,.12), rgba(255,93,93,.03)); }
+  .verdict.danger .vicon { background: var(--red-soft); color: var(--red); }
+  .verdict.neutral .vicon { color: var(--muted); }
+
+  .grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+  @media (max-width: 760px) { .grid { grid-template-columns: 1fr; } }
+  .card {
+    background: var(--card); border: 1px solid var(--card-border); border-radius: var(--radius);
+    padding: 18px 20px; min-width: 0;
+  }
+  .card h2 { font-size: 14px; margin: 0 0 12px; color: #cddaf0; font-weight: 700; letter-spacing: .4px;
+    display: flex; align-items: center; gap: 8px; }
+  .card h2 .ico { color: var(--green); font-size: 15px; }
+  .row { display: flex; justify-content: space-between; gap: 12px; padding: 6px 0; font-size: 13.5px;
+    border-bottom: 1px dashed rgba(255,255,255,.06); }
+  .row:last-of-type { border-bottom: 0; }
+  .row .k { color: var(--muted); flex: none; }
+  .row .v { text-align: right; word-break: break-word; }
+  .mono { font-family: var(--mono); font-size: 12.5px; }
+  .ok { color: #9fe870; }
+  .bad { color: #ff8c8c; }
+  .warn { color: #ffc766; }
+  .dim { color: var(--muted); }
+  .card-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 12px; }
+
+  .chips { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+  .fchip { display: flex; align-items: center; gap: 8px; padding: 8px 10px; border-radius: 10px;
+    background: rgba(255,255,255,.035); border: 1px solid rgba(255,255,255,.06); font-size: 13px; }
+  .fchip .mark { width: 18px; height: 18px; border-radius: 50%; display: grid; place-items: center;
+    font-size: 11px; font-weight: 800; flex: none; background: rgba(255,255,255,.08); color: var(--muted); }
+  .fchip.yes .mark { background: var(--green-soft); color: var(--green); }
+  .fchip.no .mark { background: rgba(255,255,255,.08); color: var(--muted); }
+  .fchip.warn .mark { background: var(--amber-soft); color: var(--amber); }
+
+  .errbox {
+    background: rgba(0,0,0,.28); border: 1px solid rgba(255,255,255,.06); border-radius: 10px;
+    padding: 10px 12px; font-family: var(--mono); font-size: 12px; color: #ffb3b3;
+    max-height: 150px; overflow: auto; white-space: pre-wrap; word-break: break-all;
+  }
+  .errbox.empty { color: var(--muted); }
+
+  details { margin-top: 16px; background: var(--card); border: 1px solid var(--card-border);
+    border-radius: var(--radius); padding: 14px 20px; }
+  details summary { cursor: pointer; color: #cddaf0; font-weight: 600; font-size: 14px; outline: none; }
+  details table { width: 100%; border-collapse: collapse; margin-top: 12px; font-size: 13px; }
+  details td { padding: 5px 6px; border-bottom: 1px dashed rgba(255,255,255,.06); vertical-align: top; }
+  details td:first-child { color: var(--muted); width: 34%; white-space: nowrap; }
+  details td:last-child { word-break: break-word; }
+
+  #taskPanel { display: none; margin-top: 16px; border-radius: var(--radius); padding: 16px 20px;
+    border: 1px solid rgba(74,168,255,.35); background: rgba(74,168,255,.07); }
+  #taskPanel.show { display: block; }
+  #taskPanel.success { border-color: rgba(118,185,0,.4); background: rgba(118,185,0,.08); }
+  #taskPanel.failed { border-color: rgba(255,93,93,.4); background: rgba(255,93,93,.07); }
+  .task-head { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; }
+  .task-head .title { font-weight: 700; font-size: 14px; }
+  .spinner { width: 15px; height: 15px; border-radius: 50%; border: 2px solid rgba(255,255,255,.25);
+    border-top-color: var(--blue); animation: spin 0.8s linear infinite; display: none; }
+  .spinner.show { display: inline-block; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  #taskLog { margin: 0; background: rgba(0,0,0,.3); border-radius: 10px; padding: 12px;
+    font-family: var(--mono); font-size: 12px; max-height: 260px; overflow: auto;
+    white-space: pre-wrap; word-break: break-all; color: #d7e3f4; }
+
+  footer { margin-top: 24px; color: var(--muted); font-size: 12.5px; line-height: 1.8; }
+  footer code { font-family: var(--mono); background: rgba(255,255,255,.07); padding: 1px 6px; border-radius: 5px; }
+  .toast { position: fixed; right: 20px; bottom: 20px; max-width: 360px; padding: 12px 16px;
+    border-radius: 12px; background: #1c2b46; border: 1px solid var(--card-border);
+    box-shadow: 0 10px 30px rgba(0,0,0,.4); font-size: 13px; display: none; z-index: 50; }
+  .toast.show { display: block; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="logo">N</div>
+    <div class="brand">
+      <h1>飞牛影音 NVIDIA 硬解修复</h1>
+      <p>检测 · 手动修补 · 显卡驱动管理 <span id="verTag" class="dim"></span></p>
+    </div>
+    <div class="spacer"></div>
+    <span id="connChip" class="chip"><span class="dot"></span><span id="connText">连接中…</span></span>
+    <button id="btnRefresh" class="btn-ghost btn-sm" type="button">↻ 重新检测</button>
+  </header>
+
+  <section id="verdict" class="verdict neutral">
+    <div class="vicon" id="vIcon">…</div>
+    <div class="vbody">
+      <div class="vtitle" id="vTitle">正在检测运行环境…</div>
+      <p class="vmsg" id="vMsg">正在检查显卡、驱动、飞牛影音服务与修复层状态。</p>
+      <div class="vactions" id="vActions"></div>
+    </div>
+  </section>
+
+  <div class="grid">
+    <section class="card">
+      <h2><span class="ico">●</span> 显卡与驱动</h2>
+      <div class="row"><span class="k">显卡型号</span><span class="v" id="gpuName">—</span></div>
+      <div class="row"><span class="k">驱动版本</span><span class="v mono" id="gpuDriver">—</span></div>
+      <div class="row"><span class="k">显存</span><span class="v" id="gpuMem">—</span></div>
+      <div class="row"><span class="k">驱动状态</span><span class="v" id="driverStatus">—</span></div>
+      <div class="row"><span class="k">驱动应用</span><span class="v" id="driverApp">—</span></div>
+      <div class="row"><span class="k">内置驱动</span><span class="v" id="drvBundled">—</span></div>
+      <div class="card-actions" id="gpuActions"></div>
+    </section>
+
+    <section class="card">
+      <h2><span class="ico">●</span> 飞牛影音服务（mediasrv）</h2>
+      <div class="row"><span class="k">服务状态</span><span class="v" id="srvActive">—</span></div>
+      <div class="row"><span class="k">进程 PID</span><span class="v mono" id="srvPid">—</span></div>
+      <div class="row"><span class="k">服务版本</span><span class="v mono" id="srvVer">—</span></div>
+      <div class="row"><span class="k">修复层加载</span><span class="v" id="procLoaded">—</span></div>
+    </section>
+
+    <section class="card">
+      <h2><span class="ico">●</span> 修复层状态</h2>
+      <div class="chips">
+        <div class="fchip" id="chipPayload"><span class="mark">?</span><span>修复文件（payload）</span></div>
+        <div class="fchip" id="chipActive"><span class="mark">?</span><span>已部署的 .so</span></div>
+        <div class="fchip" id="chipDropin"><span class="mark">?</span><span>systemd 启动配置</span></div>
+        <div class="fchip" id="chipLoaded"><span class="mark">?</span><span>进程已加载</span></div>
+      </div>
+      <div class="card-actions" id="shimActions"></div>
+    </section>
+
+    <section class="card">
+      <h2><span class="ico">●</span> 最近转码日志</h2>
+      <div class="row"><span class="k">本次启动报错数</span><span class="v" id="logErrCount">—</span></div>
+      <div style="margin-top:10px" id="logErrBox" class="errbox empty">暂无错误记录</div>
+    </section>
+  </div>
+
+  <section id="taskPanel">
+    <div class="task-head">
+      <span class="spinner" id="taskSpin"></span>
+      <span class="title" id="taskTitle">任务</span>
+      <span class="chip" id="taskChip"><span class="dot"></span><span id="taskState">运行中</span></span>
+      <div class="spacer"></div>
+      <button class="btn-ghost btn-sm" id="btnCloseTask" type="button" style="display:none">关闭</button>
+    </div>
+    <pre id="taskLog"></pre>
+  </section>
+
+  <details>
+    <summary>完整检测数据（原始值）</summary>
+    <table id="detailTable"></table>
+  </details>
+
+  <footer>
+    <div>访问地址：<code id="uiUrl">http://&lt;NAS-IP&gt;:18080</code> · 所有操作仅在本机执行，不会上传任何数据。</div>
+    <div>提示：安装后默认不修改飞牛影音，需先「检测」确认需要修补，再手动点击「启动修补」；随时可「停止修补并还原」。</div>
+  </footer>
+</div>
+<div class="toast" id="toast"></div>
+
+<script>
+(function () {
+  "use strict";
+  var st = { status: null, taskId: null, busy: false, pollTimer: null, lastKind: "" };
+  var $ = function (id) { return document.getElementById(id); };
+
+  function esc(v) {
+    if (v === null || v === undefined) return "";
+    return String(v).replace(/[&<>"']/g, function (c) {
+      return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c];
+    });
+  }
+  function toast(msg, ms) {
+    var t = $("toast");
+    t.textContent = msg;
+    t.classList.add("show");
+    clearTimeout(t._tm);
+    t._tm = setTimeout(function () { t.classList.remove("show"); }, ms || 3200);
+  }
+  var BASE = (function () {
+    var p = location.pathname || "/";
+    if (/index\.html$/.test(p)) p = p.replace(/index\.html$/, "");
+    if (p.charAt(p.length - 1) !== "/") p += "/";
+    return p;
+  })();
+  function api(path, method) {
+    var opt = { method: method || "GET", headers: {} };
+    if (method === "POST") {
+      opt.headers["X-FNNV"] = "1";
+      opt.headers["Content-Type"] = "application/json";
+      opt.body = "{}";
+    }
+    return fetch(BASE + String(path).replace(/^\/+/, ""), opt).then(function (r) {
+      return r.json().catch(function () { return { ok: false, error: "HTTP " + r.status }; });
+    });
+  }
+
+  function setChip(el, tone, mark, text) {
+    el.className = "fchip " + (tone || "");
+    el.querySelector(".mark").textContent = mark;
+    el.querySelector("span:last-child").textContent = text;
+  }
+
+  function renderChips(shim) {
+    setChip($("chipPayload"), shim.payload_exists ? "yes" : "no",
+      shim.payload_exists ? "✓" : "–", "修复文件（payload）" + (shim.payload_exists ? "" : " 缺失"));
+    setChip($("chipActive"), shim.active_exists ? "yes" : "no",
+      shim.active_exists ? "✓" : "–", "已部署的 .so");
+    setChip($("chipDropin"), shim.dropin_ok ? "yes" : (shim.dropin_exists ? "warn" : "no"),
+      shim.dropin_ok ? "✓" : (shim.dropin_exists ? "!" : "–"),
+      "systemd 启动配置" + (shim.dropin_exists && !shim.dropin_ok ? " 异常" : ""));
+    var loaded = shim.process_loaded;
+    if (loaded === null || loaded === undefined) {
+      setChip($("chipLoaded"), "warn", "?", "进程已加载（未校验）");
+    } else {
+      setChip($("chipLoaded"), loaded ? "yes" : "no", loaded ? "✓" : "–", "进程已加载");
+    }
+  }
+
+  function addBtn(container, label, cls, action, enabled) {
+    var b = document.createElement("button");
+    b.type = "button";
+    b.className = cls;
+    b.textContent = label;
+    b.disabled = !enabled || st.busy;
+    b.addEventListener("click", function () { runAction(action); });
+    container.appendChild(b);
+  }
+
+  function renderActions(v) {
+    var va = $("vActions"); va.innerHTML = "";
+    var ga = $("gpuActions"); ga.innerHTML = "";
+    var sa = $("shimActions"); sa.innerHTML = "";
+    var busyOff = !st.busy;
+
+    if (v.can_apply) {
+      addBtn(va, "启动修补", "btn-primary", "/api/repair/apply", busyOff);
+      addBtn(sa, "启动修补", "btn-primary btn-sm", "/api/repair/apply", busyOff);
+    }
+    if (v.can_restore) {
+      addBtn(va, "停止修补并还原", "btn-danger", "/api/repair/restore", busyOff);
+      addBtn(sa, "停止修补并还原", "btn-danger btn-sm", "/api/repair/restore", busyOff);
+    }
+    if (v.can_driver_install) {
+      var drv0 = st.status.driver || {};
+      var label = drv0.bundled
+        ? ("安装显卡驱动（包内自带 " + (drv0.bundled_version || "580") + "，离线）")
+        : ("安装正确显卡驱动（" + (drv0.target_app || "Nvidia-Driver-580") + "）");
+      addBtn(va, label, "btn-blue", "/api/driver/install", busyOff);
+      addBtn(ga, drv0.bundled ? "安装内置驱动" : "安装驱动", "btn-blue btn-sm", "/api/driver/install", busyOff);
+    }
+    if (v.can_driver_repair) {
+      addBtn(va, "修复并切换到 580 驱动", "btn-blue", "/api/driver/repair", busyOff);
+      addBtn(ga, "修复驱动", "btn-blue btn-sm", "/api/driver/repair", busyOff);
+    }
+    if (!va.children.length && v.code === "patched") {
+      var span = document.createElement("span");
+      span.className = "dim";
+      span.style.fontSize = "13px";
+      span.textContent = "当前已是最佳状态，无需操作。";
+      va.appendChild(span);
+    }
+  }
+
+  function renderStatus(s) {
+    st.status = s;
+    var v = s.verdict || {};
+    $("verTag").textContent = "v" + (s.version || "");
+    $("uiUrl").textContent = location.origin;
+
+    // GPU / driver
+    var g = s.gpu || {};
+    $("gpuName").textContent = g.found ? g.name : (s.hw_present ? "检测到 NVIDIA 硬件（驱动未就绪）" : "未检测到");
+    $("gpuDriver").textContent = g.found ? g.driver_version : "—";
+    $("gpuMem").textContent = g.found ? ((g.memory_used || "?") + " / " + (g.memory_total || "?") + " · 利用率 " + (g.utilization || "?")) : "—";
+    var drv = s.driver || {};
+    var dcls = drv.status === "ok" ? "ok" : (drv.status === "no_gpu" ? "dim" : "bad");
+    var dtxt = drv.status === "ok" ? "正常（580 系列）" : (drv.status === "missing" ? "未安装" : (drv.status === "broken" ? "异常" : (drv.status === "mismatch" ? "版本不匹配" : "不适用")));
+    $("driverStatus").innerHTML = '<span class="' + dcls + '">' + esc(dtxt) + '</span>';
+    $("driverApp").textContent = (drv.target_app || "") + (drv.app_installed ? " · 已安装" : " · 未安装") + (drv.switch_available ? " · 切换脚本可用" : "");
+    $("drvBundled").innerHTML = drv.bundled
+      ? '<span class="ok">可用 · ' + esc(drv.bundled_version || "580") + '（可离线安装）</span>'
+      : '<span class="dim">无（使用应用中心驱动）</span>';
+
+    // mediasrv
+    var m = s.mediasrv || {};
+    $("srvActive").innerHTML = m.exists
+      ? (m.active ? '<span class="ok">运行中 (active)</span>' : '<span class="bad">未运行 (' + esc(m.active || "inactive") + ')</span>')
+      : '<span class="bad">未找到 mediasrv.service</span>';
+    $("srvPid").textContent = m.pid ? String(m.pid) : "—";
+    $("srvVer").textContent = m.version || "—";
+    var shim = s.shim || {};
+    if (shim.process_loaded === null || shim.process_loaded === undefined) {
+      $("procLoaded").innerHTML = '<span class="warn">未校验</span>';
+    } else {
+      $("procLoaded").innerHTML = shim.process_loaded ? '<span class="ok">已加载 fnnv_shim.so</span>' : '<span class="dim">未加载</span>';
+    }
+    renderChips(shim);
+
+    // logs
+    var lg = s.logs || {};
+    $("logErrCount").innerHTML = lg.session_error_count ? '<span class="bad">' + esc(lg.session_error_count) + ' 条</span>' : '<span class="ok">0 条</span>';
+    var box = $("logErrBox");
+    if (lg.last_error) {
+      box.textContent = lg.last_error;
+      box.classList.remove("empty");
+    } else {
+      box.textContent = "本次 mediasrv 启动以来暂无错误记录";
+      box.classList.add("empty");
+    }
+
+    // verdict
+    var tones = { patched: "good", needs_repair: "warn", incomplete: "warn", driver_required: "danger", no_gpu: "neutral", unsupported: "neutral" };
+    var icons = { patched: "✓", needs_repair: "!", incomplete: "!", driver_required: "!", no_gpu: "i", unsupported: "i" };
+    var vd = $("verdict");
+    vd.className = "verdict " + (tones[v.code] || "neutral");
+    $("vIcon").textContent = icons[v.code] || "…";
+    $("vTitle").textContent = v.title || "检测完成";
+    $("vMsg").textContent = v.message || "";
+    renderActions(v);
+
+    // details
+    var rows = [
+      ["检测结论", v.code + " — " + (v.title || "")],
+      ["GPU（nvidia-smi）", g.found ? (g.name + " / " + g.driver_version + " / " + g.memory_total) : ("未就绪 " + (g.error || ""))],
+      ["NVIDIA PCI 硬件", s.hw_present ? "存在" : "未检测到"],
+      ["驱动目标", (drv.target_app || "") + "（" + (drv.target_major || "") + ".xx）"],
+      ["驱动应用已安装", drv.app_installed ? "是" : "否"],
+      ["驱动切换脚本", drv.switch_available ? "可用" : "缺失"],
+      ["内置驱动", drv.bundled ? ("可用 · " + (drv.bundled_version || "580") + " · " + (drv.bundled_path || "")) : "无"],
+      ["mediasrv.service", (m.exists ? "存在" : "缺失") + " / " + (m.active ? "active" : "inactive") + " / PID " + (m.pid || 0)],
+      ["mediasrv 版本", m.version || "未知"],
+      ["修复 payload", shim.payload_exists ? shim.payload_path + " (md5 " + shim.payload_md5 + ")" : "缺失"],
+      ["已部署 .so", shim.active_exists ? shim.active_path + " (md5 " + shim.active_md5 + ")" : "未部署"],
+      ["systemd drop-in", shim.dropin_exists ? shim.dropin_path + (shim.dropin_ok ? " (有效)" : " (内容异常)") : "未配置"],
+      ["进程加载修复层", shim.process_check_skipped ? "未校验（非 /proc 环境）" : (shim.process_loaded ? "是" : "否")],
+      ["本次启动错误数", String(lg.session_error_count || 0)]
+    ];
+    var tb = $("detailTable"); tb.innerHTML = "";
+    rows.forEach(function (r) {
+      var tr = document.createElement("tr");
+      var td1 = document.createElement("td"); td1.textContent = r[0];
+      var td2 = document.createElement("td"); td2.className = "mono"; td2.textContent = r[1];
+      tr.appendChild(td1); tr.appendChild(td2); tb.appendChild(tr);
+    });
+  }
+
+  function loadStatus(silent) {
+    return api("/api/status").then(function (s) {
+      if (!s || !s.ok) throw new Error((s && s.error) || "状态获取失败");
+      $("connChip").className = "chip ok";
+      $("connText").textContent = "已连接";
+      renderStatus(s);
+      return s;
+    }).catch(function (e) {
+      $("connChip").className = "chip bad";
+      $("connText").textContent = "连接失败";
+      if (!silent) toast("检测失败：" + e.message);
+    });
+  }
+
+  var ACTION_TITLES = {
+    "/api/repair/apply": "启动修补（应用修复层）",
+    "/api/repair/restore": "停止修补并还原",
+    "/api/driver/install": "安装显卡驱动（Nvidia-Driver-580）",
+    "/api/driver/repair": "修复并切换到 580 驱动"
+  };
+
+  function renderTask(t) {
+    var panel = $("taskPanel");
+    panel.classList.add("show");
+    panel.classList.remove("success", "failed");
+    if (t.status === "success") panel.classList.add("success");
+    if (t.status === "failed") panel.classList.add("failed");
+    $("taskSpin").classList.toggle("show", t.status === "running");
+    $("taskTitle").textContent = ACTION_TITLES[st.lastKind] || t.kind;
+    var chip = $("taskChip");
+    var stateTxt = { running: "运行中", success: "已完成", failed: "失败" }[t.status] || t.status;
+    chip.className = "chip " + (t.status === "success" ? "ok" : (t.status === "failed" ? "bad" : "warn"));
+    $("taskState").textContent = stateTxt;
+    var pre = $("taskLog");
+    pre.textContent = (t.log || []).join("\n") + (t.error ? ("\n[错误] " + t.error) : "");
+    pre.scrollTop = pre.scrollHeight;
+    $("btnCloseTask").style.display = t.status === "running" ? "none" : "inline-flex";
+  }
+
+  function pollTask(id) {
+    api("/api/task?id=" + encodeURIComponent(id)).then(function (t) {
+      if (!t || !t.ok) throw new Error((t && t.error) || "任务不存在");
+      renderTask(t);
+      if (t.status === "running") {
+        st.pollTimer = setTimeout(function () { pollTask(id); }, 700);
+        return;
+      }
+      st.busy = false;
+      st.taskId = null;
+      if (t.status === "success") toast("操作完成：" + (ACTION_TITLES[st.lastKind] || ""));
+      else toast("操作失败：" + (t.error || "详见任务日志"), 5000);
+      loadStatus(true);
+    }).catch(function (e) {
+      st.busy = false;
+      toast("任务查询失败：" + e.message);
+      loadStatus(true);
+    });
+  }
+
+  function runAction(url) {
+    if (st.busy) { toast("已有任务正在运行"); return; }
+    st.busy = true;
+    st.lastKind = url;
+    loadStatus(true);
+    api(url, "POST").then(function (r) {
+      if (!r || !r.ok) throw new Error((r && r.error) || "请求失败");
+      st.taskId = r.task_id;
+      $("taskPanel").classList.add("show");
+      $("taskTitle").textContent = ACTION_TITLES[url] || "任务";
+      $("taskLog").textContent = "正在启动任务…";
+      $("taskSpin").classList.add("show");
+      $("btnCloseTask").style.display = "none";
+      pollTask(r.task_id);
+    }).catch(function (e) {
+      st.busy = false;
+      toast("发起失败：" + e.message);
+      loadStatus(true);
+    });
+  }
+
+  $("btnRefresh").addEventListener("click", function () {
+    if (st.busy) { toast("任务运行中，请稍候"); return; }
+    loadStatus(false);
+  });
+  $("btnCloseTask").addEventListener("click", function () {
+    $("taskPanel").classList.remove("show");
+  });
+
+  loadStatus(true);
+  setInterval(function () {
+    if (!st.busy && !document.hidden) loadStatus(true);
+  }, 8000);
+})();
+</script>
+</body>
+</html>

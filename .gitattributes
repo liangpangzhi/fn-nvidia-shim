@@ -1,0 +1,6 @@
+* text=auto eol=lf
+*.so binary
+*.png binary
+*.PNG binary
+*.fpk binary
+*.run binary
