@@ -296,8 +296,9 @@
   function renderChips(shim, cpu) {
     setChip($("chipPayload"), shim.payload_exists ? "yes" : "no",
       shim.payload_exists ? "✓" : "–", "修复文件（payload）" + (shim.payload_exists ? "" : " 缺失"));
-    setChip($("chipActive"), shim.active_exists ? "yes" : "no",
-      shim.active_exists ? "✓" : "–", "已部署的 .so");
+    setChip($("chipActive"), shim.stale ? "warn" : (shim.active_exists ? "yes" : "no"),
+      shim.stale ? "!" : (shim.active_exists ? "✓" : "–"),
+      "已部署的 .so" + (shim.stale ? " 需更新" : ""));
     setChip($("chipDropin"), shim.dropin_ok ? "yes" : (shim.dropin_exists ? "warn" : "no"),
       shim.dropin_ok ? "✓" : (shim.dropin_exists ? "!" : "–"),
       "systemd 启动配置" + (shim.dropin_exists && !shim.dropin_ok ? " 异常" : ""));
@@ -453,7 +454,7 @@
       ["mediasrv.service", (m.exists ? "存在" : "缺失") + " / " + (m.active ? "active" : "inactive") + " / PID " + (m.pid || 0)],
       ["mediasrv 版本", m.version || "未知"],
       ["修复 payload", shim.payload_exists ? shim.payload_path + " (md5 " + shim.payload_md5 + ")" : "缺失"],
-      ["已部署 .so", shim.active_exists ? shim.active_path + " (md5 " + shim.active_md5 + ")" : "未部署"],
+      ["已部署 .so", shim.active_exists ? shim.active_path + " (md5 " + shim.active_md5 + ")" + (shim.stale ? " · 旧版本，需重新「启动修补」" : "") : "未部署"],
       ["systemd drop-in", shim.dropin_exists ? shim.dropin_path + (shim.dropin_ok ? " (有效)" : " (内容异常或为旧版)") : "未配置"],
       ["快速启动环境", shim.dropin_fast_start ? "已启用（HOME + CUDA_CACHE_PATH）" : "未启用"],
       ["GPU 内核缓存", (cc.exists ? cc.dir : (cc.dir || "未创建")) + " · 条目 " + (cc.entries || 0) + (cc.warm ? " · 已预热" : " · 未预热")],

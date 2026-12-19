@@ -36,7 +36,7 @@ import socket
 import socketserver
 
 APP_NAME = "fn-nvidia-shim"
-APP_VERSION = "2.2.3"
+APP_VERSION = "2.2.4"
 UI_DIR = os.path.dirname(os.path.abspath(__file__))
 
 ROOT = os.environ.get("FNV_ROOT", "").rstrip("/\\")
@@ -550,6 +550,9 @@ def detect():
 
     payload_exists = os.path.isfile(PAYLOAD)
     active_exists = os.path.isfile(ACTIVE_SO)
+    payload_md5 = md5_file(PAYLOAD) if payload_exists else ""
+    active_md5 = md5_file(ACTIVE_SO) if active_exists else ""
+    stale = bool(payload_exists and active_exists and payload_md5 != active_md5)
     dropin_exists = os.path.isfile(DROPIN)
     dropin_text = read_text(DROPIN) if dropin_exists else ""
     dropin_fast = bool("HOME=/root" in dropin_text and "CUDA_CACHE_PATH=" in dropin_text)
@@ -560,9 +563,10 @@ def detect():
 
     shim = {
         "payload_exists": payload_exists,
-        "payload_md5": md5_file(PAYLOAD) if payload_exists else "",
+        "payload_md5": payload_md5,
         "active_exists": active_exists,
-        "active_md5": md5_file(ACTIVE_SO) if active_exists else "",
+        "active_md5": active_md5,
+        "stale": stale,
         "dropin_exists": dropin_exists,
         "dropin_ok": dropin_ok,
         "dropin_fast_start": dropin_fast,
@@ -600,7 +604,7 @@ def detect():
                    can_driver_repair=(d_action == "repair"))
     else:
         # GPU + driver ready
-        if shim["dropin_ok"] and shim["active_exists"] and loaded is not False:
+        if shim["dropin_ok"] and shim["active_exists"] and loaded is not False and not stale:
             if cache["warm"]:
                 fast_msg = "GPU 内核缓存已就绪，点击播放约 1 秒即可开始硬解/硬编。"
             else:
@@ -615,7 +619,9 @@ def detect():
                        can_restore=True, can_prewarm=(not cache["warm"]))
         elif shim["dropin_exists"] or shim["active_exists"]:
             hint = ""
-            if shim["dropin_exists"] and not shim["dropin_fast_start"] and "LD_PRELOAD" in dropin_text:
+            if stale:
+                hint = "检测到已部署的修复层不是最新版本（旧版 .so），"
+            elif shim["dropin_exists"] and not shim["dropin_fast_start"] and "LD_PRELOAD" in dropin_text:
                 hint = "检测到旧版启动配置（缺少快速启动环境变量），"
             ver.update(code="incomplete", title="检测到需要修补（修复层未生效）",
                        message=hint + "修复层文件或配置不完整，或 mediasrv 未加载修复层，请点击“启动修补”修复并重启服务。",

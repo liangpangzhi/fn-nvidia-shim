@@ -407,6 +407,42 @@ def test_cpu_toggle_and_cli(root):
     print("PASS CLI --ensure-cpu-decode (auto-enable on install + idempotent + conf fallback)")
 
 
+def test_stale_shim_update(root):
+    root = make_root(root)
+    dropin = os.path.join(root, "etc", "systemd", "system", "mediasrv.service.d", "10-fnnv-shim.conf")
+    active = os.path.join(root, "usr", "local", "lib", "fnnv", "fnnv_shim.so")
+    write(dropin, '[Service]\nEnvironment="LD_PRELOAD=/usr/local/lib/fnnv/fnnv_shim.so"\n'
+                  'Environment="FN_SHIM_MODE=rewrite"\nEnvironment="FN_SHIM_SWO=1"\n'
+                  'Environment="HOME=/root"\nEnvironment="CUDA_CACHE_PATH=/root/.nv/ComputeCache"\n'
+                  'Environment="CUDA_CACHE_MAXSIZE=1073741824"\n')
+    write(active, "OLD-SHIM-BUILD")
+    conf_true = '{"cpu":{"allowDecoding":true},"cache":"/vol1/mediasrv.transcode"}\n'
+    mock = mock_file(root, [
+        {"match": "nvidia-smi --query-gpu", "out": "Quadro P620, 580.142, 2048 MiB, 0 MiB, 0 %\n"},
+        {"match": "CUDA_CACHE_MAXSIZE", "rc": 0, "out": "prewarm ok\n",
+         "touch": ["root/.nv/ComputeCache/8/a/k1", "root/.nv/ComputeCache/8/b/k2"]},
+        {"match": "mediasrv cpuSetting allowDecoding=true", "rc": 0, "out": '{"result":"succ"}',
+         "write": {"usr/trim/etc/mediasrv.conf": conf_true}},
+    ] + SYS_SYSTEMCTL)
+    srv = start_server(root, mock, os.path.join(root, "cmds.log"))
+    try:
+        s = status()
+        assert s["shim"]["stale"] is True, s["shim"]
+        assert s["verdict"]["code"] == "incomplete", s["verdict"]
+        assert s["verdict"]["can_apply"] is True
+        assert "不是最新版本" in s["verdict"]["message"], s["verdict"]["message"]
+        code, body = http("/api/repair/apply", "POST", {"X-FNNV": "1"})
+        t = wait_task(json.loads(body)["task_id"])
+        assert t["status"] == "success", t
+        s = status()
+        assert s["shim"]["stale"] is False, s["shim"]
+        assert s["verdict"]["code"] == "patched", s["verdict"]
+        assert open(active).read() == "ELF-FAKE-PAYLOAD"
+        print("PASS stale active .so detected -> apply updates it -> patched")
+    finally:
+        stop_server(srv)
+
+
 def main():
     base = os.path.join(ROOT_DIR, "scratch", "mockroot")
     try:
@@ -417,6 +453,7 @@ def main():
         test_bundled_driver_offline(os.path.join(base, "e"))
         test_prewarm_action_and_legacy_dropin(os.path.join(base, "f"))
         test_cpu_toggle_and_cli(os.path.join(base, "g"))
+        test_stale_shim_update(os.path.join(base, "h"))
         print("ALL MOCK TESTS PASSED")
     finally:
         if os.path.exists(base):

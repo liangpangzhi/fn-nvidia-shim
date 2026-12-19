@@ -765,17 +765,18 @@ static char *rewrite_chain(const char *in)
             drop = 1;                       /* the graph is CUDA already */
         } else if (strstr(seg, "hwupload@vulkan_upload")) {
             snprintf(rep, sizeof(rep), "%s", seg);
-            if (wm && swo) {
+            if (wm && swo && strstr(seg, "[sub]")) {
                 /* subtitle layer of the watermark chain: keep it in software so
                  * the CPU can blend it; the "[sub]" output label must survive,
                  * hence null instead of dropping the segment */
                 replace_token(rep, sizeof(rep), "hwupload@vulkan_upload", "null");
             } else {
-                /* Plain (single-input) chains start from software decoded frames
-                 * (e.g. H.264 High 10 that NVDEC cannot decode): the frames must
-                 * be uploaded to CUDA here, otherwise scale_cuda receives a
-                 * software frame and graph config fails with -38.  Same for the
-                 * GPU-overlay variant (non-SWO). */
+                /* Main picture (or any non-SWO upload): mediasrv only emits
+                 * this upload when the decoder runs in software (e.g. H.264
+                 * High 10 that NVDEC cannot decode), so the frames must be
+                 * uploaded to CUDA here, otherwise scale_cuda receives a
+                 * software frame and graph config fails with -38.  Hardware
+                 * decode chains have no upload on the main branch at all. */
                 replace_token(rep, sizeof(rep), "hwupload@vulkan_upload", "hwupload_cuda");
                 if (wm) replace_token(rep, sizeof(rep), "format=rgba", "format=yuva420p");
             }
