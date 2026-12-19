@@ -697,6 +697,20 @@ static char *rewrite_chain(const char *in)
     const char *alg   = map_alg(sp.alg);
     const char *outfmt = map_fmt(sp.f1, "p010le");
 
+    /*
+     * SWO (CPU blended subtitle) output format feeding hwupload_cuda / NVENC.
+     *
+     * With NV12 and a width that is not a multiple of 32 bytes the last
+     * partial row block is lost: a 720 px wide frame loses the rightmost
+     * 16 luma columns (and ~8 chroma bytes), which the decoder shows as a
+     * bright green vertical bar on the right edge (Y=0, U=V=0).  Planar
+     * yuv420p does not have this problem and is accepted by NVENC on CUDA
+     * frames just the same, so use it for those widths.
+     */
+    const char *ovfmt = outfmt;
+    if (sw_overlay() && wm && strcmp(outfmt, "nv12") == 0 && (w % 32) != 0)
+        ovfmt = "yuv420p";
+
     size_t cap = strlen(in) * 3 + 8192;
     char *out = malloc(cap);
     if (!out) return NULL;
@@ -738,7 +752,7 @@ static char *rewrite_chain(const char *in)
                  * mediasrv configured (10-bit vs 8-bit). */
                 snprintf(rep, sizeof(rep),
                          "%soverlay=x=%d:y=%d,format=%s[ov]",
-                         labels, wm_x, wm_y, outfmt);
+                         labels, wm_x, wm_y, ovfmt);
             } else if (wm && sp.has_tonemap) {
                 snprintf(rep, sizeof(rep),
                          "%soverlay_cuda=x=%d:y=%d:eof_action=%s:repeatlast=%d"

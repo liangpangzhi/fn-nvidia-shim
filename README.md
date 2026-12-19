@@ -8,6 +8,8 @@
 
 | 版本 | 文件 | 大小 | md5 | 说明 |
 |---|---|---|---|---|
+| v2.2.5 | `fn-nvidia-shim-2.2.5.fpk` | 41,984 B | `254dde2a43880ee334416fe7738b404b` | 标准版：修复**软解 + 位图字幕、宽度非 32 对齐（如 720）片源右侧绿色竖条**（SWO 输出由 nv12 改为 yuv420p）；字幕烧录与硬解路径回归正常 |
+| v2.2.5 | `fn-nvidia-shim-with-driver-2.2.5.fpk` | 396,607,605 B（约 378 MB） | `218bf4e4533be619f336a1c51dc19037` | **自带驱动版**：内置 NVIDIA 580.142 安装器，可离线安装驱动；功能同标准版 v2.2.5 |
 | v2.2.4 | `fn-nvidia-shim-2.2.4.fpk` | 41,838 B | `c58919697f7e08211a5df4f685fc8c51` | 标准版：修复**软解片源 + PGS/DVD 位图字幕**烧录失败；面板自动识别旧版修复层并提示重新应用 |
 | v2.2.4 | `fn-nvidia-shim-with-driver-2.2.4.fpk` | 396,607,837 B（约 378 MB） | `6c8bcb944fd924f5251395840ca80b89` | **自带驱动版**：内置 NVIDIA 580.142 安装器，可离线安装驱动；功能同标准版 v2.2.4 |
 | v2.2.3 | `fn-nvidia-shim-2.2.3.fpk` | 41,628 B | `f63f13920c6b7b5faba3a6048231ba0b` | 新增 **CPU 软解兜底**（安装后自动开启 `allowDecoding`，面板可开关），修复 H.264 10-bit 等 NVDEC 不支持片源播放失败 |
@@ -18,9 +20,9 @@
 | v2.2.0 | `fn-nvidia-shim-with-driver-2.2.0.fpk` | 396,601,720 B（约 378 MB） | `acef635df43526b0c03175eb7b236572` | 首个**自带驱动版**（旧 shim） |
 | v2.1.0 | `fn-nvidia-shim-2.1.0.fpk` | 34,972 B | `a8d99e016681934d8af696cbe1550876` | 首个带图形面板的标准版 |
 
-两个包 appname 都是 `fn-nvidia-shim`，互斥，装哪个就以哪个运行（切换需先卸载旧版）。源码当前版本为 **2.2.4**，按下方「重新编译」可自行打标准版或自带驱动版。
+两个包 appname 都是 `fn-nvidia-shim`，互斥，装哪个就以哪个运行（切换需先卸载旧版）。源码当前版本为 **2.2.5**，按下方「重新编译」可自行打标准版或自带驱动版。
 
-> 从旧版升级：应用中心提示「已安装」时先卸载再装 2.2.4。旧版（≤2.2.3）的启动配置/CPU 软解开关在重装后会自动补齐：安装钩子自动开启 `cpu.allowDecoding=true`；若面板提示「已部署的修复层不是最新版本」或「检测到旧版启动配置」，再点一次「启动修补」即可更新 `.so` 并预热内核缓存（一次性约 15 秒）。
+> 从旧版升级：应用中心提示「已安装」时先卸载再装 2.2.5。旧版（≤2.2.3）的启动配置/CPU 软解开关在重装后会自动补齐：安装钩子自动开启 `cpu.allowDecoding=true`；若面板提示「已部署的修复层不是最新版本」或「检测到旧版启动配置」，再点一次「启动修补」即可更新 `.so` 并预热内核缓存（一次性约 15 秒）。
 
 ## 解决什么问题
 
@@ -181,9 +183,26 @@ mediasrv 的 NVIDIA 转码滤镜链模板基于 Vulkan（`scale_vulkan=...:tonem
 | 全新安装 2.2.4 | CPU 软解兜底自动开启；`payload md5 = active md5 = caec5eb4…`，`stale=false`，结论 `patched` |
 | 后端 mock 测试 | 10 项全过（含旧版 .so → 提示更新 → 修补后 `patched`） |
 
+### 软解 + 位图字幕右侧绿色竖条修复实测（v2.2.5，Quadro P620）
+
+**问题**：《虚界之魔兽》S01E01（H.264 High 10 720×480）选 DVD 位图字幕播放时，画面右侧出现约 16 px 宽的亮绿色竖条。
+
+**原因**：2.2.4 的 SWO（CPU 叠字幕）输出格式沿用了原链的 `format=nv12`，再 `hwupload_cuda` 送 NVENC。FFmpeg 在该构建/驱动组合下，**NV12 且宽度不是 32 的倍数**时（720 = 22×32 + 16）每行尾部 16 个亮度列（及约 8 个色度字节）丢失为 0（Y=0、U=V=0 解码即绿色）。隔离测试：同一链改输出 `yuv420p` 后 NVENC 编码再解码，右侧像素完整（720 列均非零）；纯软件 `overlay,format=nv12` 直接进 NVENC 同样复现，确认与 shim 的 hwupload 无关。
+
+**修复**：`fnnv_shim.c` 在 SWO 合成输出处判断：若原输出格式为 `nv12` 且目标宽度 `% 32 != 0`，改用 `yuv420p`（`... overlay=...,format=yuv420p[ov];[ov]hwupload_cuda`，NVENC 可直接接收 CUDA yuv420p 帧）；宽度 32 对齐的 1080p/4K 仍走原 nv12，10-bit `p010le` 路径不变。
+
+| 验证项 | 结果 |
+|---|---|
+| Hi10P + DVD 位图字幕（sub=3, 720×480） | 修复前右侧 16 列全 0（绿条）；修复后 `Y mid last24` 全部 >18，`nonzero_end=719`；跨 9 个分片抽帧 `green_right=0`，橙色双语字幕正常烧入 |
+| Hi10P + subrip / 无字幕 | 正常，右侧完整 |
+| 4K HEVC HDR + PGS（sub=7） | 仍硬解硬编，输出 `hevc Main 10 1280×720` |
+| 4K HDR 无字幕 | 正常 |
+| 全新安装 2.2.5 | CPU 软解兜底自动开启；`payload md5 = active md5 = 133d6974…`，`stale=false`，结论 `patched` |
+| 后端 mock 测试 | 10 项全过 |
+
 ## 重装 NAS 后
 
-1. 安装 `fn-nvidia-shim-with-driver-2.2.4.fpk`（或标准版 + 应用中心 `Nvidia-Driver-580`）；装完自动开启 CPU 软解兜底（无需手动操作）
+1. 安装 `fn-nvidia-shim-with-driver-2.2.5.fpk`（或标准版 + 应用中心 `Nvidia-Driver-580`）；装完自动开启 CPU 软解兜底（无需手动操作）
 2. 打开面板 → 驱动缺失点「安装显卡驱动（包内自带 580.142）」→ 驱动 OK 后点「启动修补」（会自动预热内核缓存，约 15 秒，只需一次）
 3. 之后 H.264 10-bit 等 NVDEC 不支持的片源也能正常播放（CPU 软解 + GPU 编码）
 
@@ -233,12 +252,12 @@ up.py                           SSH 上传并执行命令的部署小工具（�
 # 1) 修复层 shim（产物写入 fpk/app/bin/fnnv_shim.so）
 ./tools/build_shim.sh              # 或 USE_DOCKER=1 ./tools/build_shim.sh
 
-# 2) 标准版 fpk（版本取 fpk/manifest，当前 2.2.4）
+# 2) 标准版 fpk（版本取 fpk/manifest，当前 2.2.5）
 python tools/pack_fpk.py --out fn-nvidia-shim.fpk
 
 # 3) 自带驱动版（在 NAS 或任何有 580.142.run 的 Linux 环境）
 python3 tools/pack_fpk.py --driver /vol1/@appcenter/Nvidia-Driver-580/NVIDIA-Linux-x86_64-580.142.run \
-  --override version=2.2.4 \
+  --override version=2.2.5 \
   --override 'display_name=NVIDIA 硬解修复（自带驱动）' \
   --override 'desc=带图形界面并内置 NVIDIA 580.142 驱动的飞牛影音硬解修复...' \
   --out fn-nvidia-shim-with-driver.fpk
@@ -256,6 +275,9 @@ MIT，见 [LICENSE](LICENSE)。
 
 ## 更新记录
 
+- **2.2.5（2026-12-19）** 修复软解 + 位图字幕片源右侧绿色竖条：
+  1. `fnnv_shim.c`：SWO（CPU 叠字幕）合成输出在 `nv12` 且宽度非 32 对齐时改用 `yuv420p`，避免 NVENC/NV12 在 720 等宽度上丢失每行尾部 16 列（Y/U/V 全 0 → 绿色竖条）。
+  2. 回归：Hi10P + DVD 字幕（9 个分片抽帧右侧无绿条、橙色字幕正常烧入）、文字字幕、无字幕、4K HDR + PGS / 无字幕全部通过；全新安装 2.2.5 自动开启 CPU 软解兜底。
 - **2.2.4（2026-12-19）** 修复软解片源叠加位图字幕烧录失败：
   1. `fnnv_shim.c`：SWO 模式下只有字幕层（带 `[sub]` 标签）的 `hwupload@vulkan_upload` 替换为 `null`，主画面层改为 `hwupload_cuda`。修复 H.264 High 10 等 CPU 软解片源选 DVD/PGS 位图字幕时 `avfilter_graph_config error` / `errno -38`（此前无字幕、文字字幕、硬解片源均正常）。
   2. 面板/后端新增旧版修复层检测（payload 与已部署 `.so` md5 不一致 → 结论 `incomplete`，提示「已部署的修复层不是最新版本」，点「启动修补」即更新）。

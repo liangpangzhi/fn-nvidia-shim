@@ -53,13 +53,13 @@ abort ... errno -12, msg 'Cannot allocate memory'
 
 六、下载地址（GitHub Releases）
 
-标准版 v2.2.4（约 41 KB）
-https://github.com/liangpangzhi/fn-nvidia-shim/releases/download/v2.2.4/fn-nvidia-shim-2.2.4.fpk
+标准版 v2.2.5（约 41 KB）
+https://github.com/liangpangzhi/fn-nvidia-shim/releases/download/v2.2.5/fn-nvidia-shim-2.2.5.fpk
 
-自带驱动版 v2.2.4（约 378 MB）
-https://github.com/liangpangzhi/fn-nvidia-shim/releases/download/v2.2.4/fn-nvidia-shim-with-driver-2.2.4.fpk
+自带驱动版 v2.2.5（约 378 MB）
+https://github.com/liangpangzhi/fn-nvidia-shim/releases/download/v2.2.5/fn-nvidia-shim-with-driver-2.2.5.fpk
 
-旧版 v2.1.0 / v2.2.0 / v2.2.1 / v2.2.2 / v2.2.3 见 Releases 页面
+旧版 v2.1.0 / v2.2.0 / v2.2.1 / v2.2.2 / v2.2.3 / v2.2.4 见 Releases 页面
 
 源码与说明
 https://github.com/liangpangzhi/fn-nvidia-shim
