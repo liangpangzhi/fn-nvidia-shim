@@ -97,6 +97,7 @@ def make_root(base, with_payload=True, driver_installed=True, driver_ok=True):
     write(os.path.join(base, "usr", "trim", "logs", "mediasrv.log"),
           "[12-18 08:00:00.000] [info] version 0.8.46\n"
           "[12-18 08:00:01.000] [info] gpu enable: true\n")
+    write(os.path.join(base, "usr", "trim", "lib", "mediasrv", "ffmpeg"), "#!/bin/sh\n")
     if with_payload:
         write(os.path.join(base, "usr", "local", "lib", "fnnv", "payload", "fnnv_shim.so"), "ELF-FAKE-PAYLOAD")
     if driver_installed:
@@ -116,6 +117,8 @@ def test_normal_flow(root):
     root = make_root(root)
     mock = mock_file(root, [
         {"match": "nvidia-smi --query-gpu", "out": "Quadro P620, 580.142, 2048 MiB, 0 MiB, 0 %\n"},
+        {"match": "CUDA_CACHE_MAXSIZE", "rc": 0, "out": "prewarm ok\n",
+         "touch": ["root/.nv/ComputeCache/8/a/k1", "root/.nv/ComputeCache/8/b/k2"]},
     ] + SYS_SYSTEMCTL)
     log = os.path.join(root, "cmds.log")
     srv = start_server(root, mock, log)
@@ -143,13 +146,21 @@ def test_normal_flow(root):
         assert t["status"] == "success", t
         dropin = os.path.join(root, "etc", "systemd", "system", "mediasrv.service.d", "10-fnnv-shim.conf")
         active = os.path.join(root, "usr", "local", "lib", "fnnv", "fnnv_shim.so")
-        assert os.path.isfile(dropin) and "LD_PRELOAD" in open(dropin, encoding="utf-8").read()
+        dtext = open(dropin, encoding="utf-8").read()
+        assert os.path.isfile(dropin) and "LD_PRELOAD" in dtext
+        # fast-start env must be written so the CUDA JIT cache is used
+        assert "HOME=/root" in dtext and "CUDA_CACHE_PATH=/root/.nv/ComputeCache" in dtext, dtext
+        assert "CUDA_CACHE_MAXSIZE=" in dtext, dtext
         assert os.path.isfile(active) and open(active).read() == "ELF-FAKE-PAYLOAD"
+        assert "CUDA_CACHE_MAXSIZE" in open(log, encoding="utf-8").read()
 
         s = status()
         assert s["verdict"]["code"] == "patched", s["verdict"]
         assert s["shim"]["dropin_ok"] and s["shim"]["active_exists"]
+        assert s["shim"]["dropin_fast_start"] is True
+        assert s["shim"]["cuda_cache"]["warm"] is True, s["shim"]["cuda_cache"]
         assert s["verdict"]["can_apply"] is False and s["verdict"]["can_restore"] is True
+        assert s["verdict"]["can_prewarm"] is False
 
         # restore
         code, body = http("/api/repair/restore", "POST", {"X-FNNV": "1"})
@@ -273,6 +284,53 @@ def test_bundled_driver_offline(root):
         stop_server(srv)
 
 
+def test_prewarm_action_and_legacy_dropin(root):
+    # legacy (2.2.1) drop-in: has LD_PRELOAD but no fast-start env -> incomplete
+    root = make_root(root)
+    dropin = os.path.join(root, "etc", "systemd", "system", "mediasrv.service.d", "10-fnnv-shim.conf")
+    active = os.path.join(root, "usr", "local", "lib", "fnnv", "fnnv_shim.so")
+    legacy = ('[Service]\nEnvironment="LD_PRELOAD=/usr/local/lib/fnnv/fnnv_shim.so"\n'
+              'Environment="FN_SHIM_MODE=rewrite"\nEnvironment="FN_SHIM_SWO=1"\n')
+    write(dropin, legacy)
+    write(active, "ELF-FAKE-PAYLOAD")
+    mock = mock_file(root, [
+        {"match": "nvidia-smi --query-gpu", "out": "Quadro P620, 580.142, 2048 MiB, 0 MiB, 0 %\n"},
+        {"match": "CUDA_CACHE_MAXSIZE", "rc": 0, "out": "prewarm ok\n",
+         "touch": ["root/.nv/ComputeCache/0/a/k1", "root/.nv/ComputeCache/0/b/k2"]},
+    ] + SYS_SYSTEMCTL)
+    log = os.path.join(root, "cmds.log")
+    srv = start_server(root, mock, log)
+    try:
+        s = status()
+        assert s["verdict"]["code"] == "incomplete", s["verdict"]
+        assert s["shim"]["dropin_fast_start"] is False
+        assert s["verdict"]["can_apply"] is True
+        print("PASS legacy drop-in flagged as incomplete (offers re-apply)")
+    finally:
+        stop_server(srv)
+
+    # new drop-in applied, but kernel cache empty -> patched + can_prewarm
+    write(dropin, legacy + 'Environment="HOME=/root"\n'
+          'Environment="CUDA_CACHE_PATH=/root/.nv/ComputeCache"\n'
+          'Environment="CUDA_CACHE_MAXSIZE=1073741824"\n')
+    srv = start_server(root, mock, log)
+    try:
+        s = status()
+        assert s["verdict"]["code"] == "patched", s["verdict"]
+        assert s["verdict"]["can_prewarm"] is True, s["verdict"]
+        assert s["shim"]["cuda_cache"]["warm"] is False
+        code, body = http("/api/prewarm", "POST", {"X-FNNV": "1"})
+        assert code == 200, body
+        t = wait_task(json.loads(body)["task_id"])
+        assert t["status"] == "success", t
+        s = status()
+        assert s["shim"]["cuda_cache"]["warm"] is True, s["shim"]["cuda_cache"]
+        assert s["verdict"]["can_prewarm"] is False, s["verdict"]
+        print("PASS prewarm action fills CUDA cache -> can_prewarm clears")
+    finally:
+        stop_server(srv)
+
+
 def main():
     base = os.path.join(ROOT_DIR, "scratch", "mockroot")
     try:
@@ -281,6 +339,7 @@ def main():
         test_driver_missing_install(os.path.join(base, "c"))
         test_driver_broken_repair(os.path.join(base, "d"))
         test_bundled_driver_offline(os.path.join(base, "e"))
+        test_prewarm_action_and_legacy_dropin(os.path.join(base, "f"))
         print("ALL MOCK TESTS PASSED")
     finally:
         if os.path.exists(base):

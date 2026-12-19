@@ -32,8 +32,9 @@ fi
 chmod 755 "$TARGET/bin/fnnv_shim.so" 2>/dev/null || true
 chmod 755 "$TARGET/server/app.py" 2>/dev/null || true
 
-# start the Web UI (best effort; the desktop icon starts it on demand too)
-TRIM_APPDEST="$TARGET" /bin/bash "$HERE/main" start >/dev/null 2>&1 || \
+# (re)start the Web UI: on upgrade the previous process still runs the old build
+# (best effort; the desktop icon starts it on demand too)
+TRIM_APPDEST="$TARGET" /bin/bash "$HERE/main" restart >/dev/null 2>&1 || \
     echo "$TAG WARN: Web UI not started yet; open the desktop icon to start it"
 echo "$TAG OK: Web UI ready (desktop icon / app center open / port 18080); shim not applied automatically"
 exit 0

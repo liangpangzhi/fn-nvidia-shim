@@ -29,6 +29,7 @@ abort ... errno -12, msg 'Cannot allocate memory'
 - **一键还原**：「停止修补并还原」恢复默认链路；卸载完整清理
 - **驱动管理**：检测驱动是否为正确的 580 系列，可安装/修复（P620 等 Pascal 卡请勿切 610）
 - **自带驱动版**：内置 NVIDIA 580.142 安装器，不依赖应用中心驱动应用、可离线安装，重装系统后只装这一个包即可
+- **起播加速**：启用 CUDA 内核缓存并自动预热，点击视频后约 1 秒就开始 GPU 硬解（原来要等 6–15 秒）
 
 ## 实测（Quadro P620 / 驱动 580.142 / 4K HEVC 10bit + PGS 字幕）
 
@@ -36,18 +37,20 @@ abort ... errno -12, msg 'Cannot allocate memory'
 - `nvidia-smi pmon`：mediasrv 的 enc 峰值 99% / dec 62%，确认硬解硬编在跑
 - 抽帧逐像素对比：PGS 中文字幕正确烧入画面
 - 还原/卸载后回到原始行为，mediasrv 正常运行；标准版、自带驱动版均已实机验证
+- 起播速度（v2.2.2）：4K HEVC 10bit HDR + PGS 字幕点击到可播放由 ~16.5 秒降到 ~1.6 秒（getPlayLink 15.5 秒 → 1.0 秒）；1080p 由 ~6.4 秒降到 ~1.4 秒
 
 ## 安装
 
 1. 下载 `.fpk`（见下方）
 2. 应用中心 → 手动安装 → 选择 fpk（无签名包会提示接受风险，确认即可）
-3. 打开「NVIDIA 硬解修复」面板 → 检测 → 按提示装驱动 → 点「启动修补」
+3. 打开「NVIDIA 硬解修复」面板 → 检测 → 按提示装驱动 → 点「启动修补」（首次会自动预热内核缓存约 15 秒，只需一次）
 4. 播视频验证，`nvidia-smi pmon -c 3 -s u` 看 enc/dec 列是否活跃
 
 ## 下载（GitHub Releases）
 
-- 标准版 v2.1.0：https://github.com/liangpangzhi/fn-nvidia-shim/releases/download/v2.1.0/fn-nvidia-shim-2.1.0.fpk （34 KB）
-- 自带驱动版 v2.2.0：https://github.com/liangpangzhi/fn-nvidia-shim/releases/download/v2.2.0/fn-nvidia-shim-with-driver-2.2.0.fpk （约 378 MB）
+- 标准版 v2.2.2：https://github.com/liangpangzhi/fn-nvidia-shim/releases/download/v2.2.2/fn-nvidia-shim-2.2.2.fpk （约 38 KB）
+- 自带驱动版 v2.2.2：https://github.com/liangpangzhi/fn-nvidia-shim/releases/download/v2.2.2/fn-nvidia-shim-with-driver-2.2.2.fpk （约 378 MB）
+- 旧版：v2.1.0 / v2.2.0 / v2.2.1（见 Releases 页面）
 
 源码与说明：https://github.com/liangpangzhi/fn-nvidia-shim
 

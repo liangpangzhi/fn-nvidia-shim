@@ -8,6 +8,7 @@ Serves the management page and exposes a small JSON API:
   GET  /api/status
   POST /api/repair/apply      manually enable the CUDA rewrite shim
   POST /api/repair/restore    remove the shim, restore stock mediasrv
+  POST /api/prewarm           pre-compile the CUDA filter kernels into the cache
   POST /api/driver/install    install the correct NVIDIA driver app
   POST /api/driver/repair     re-select the 580 driver runtime (repair)
   GET  /api/task?id=...
@@ -33,7 +34,7 @@ import socket
 import socketserver
 
 APP_NAME = "fn-nvidia-shim"
-APP_VERSION = "2.2.1"
+APP_VERSION = "2.2.2"
 UI_DIR = os.path.dirname(os.path.abspath(__file__))
 
 ROOT = os.environ.get("FNV_ROOT", "").rstrip("/\\")
@@ -84,12 +85,35 @@ DRIVER_SWITCH_CANDIDATES = [
     P("var/apps/Nvidia-Driver-580/target/nvidia-runtime-switch"),
 ]
 
+# Fast start: mediasrv.service ships without HOME, so the CUDA
+# driver silently skips its on-disk JIT cache (~/.nv/ComputeCache) and has to
+# re-compile every scale_cuda / tonemap_cuda kernel from PTX on the CPU for
+# every playback (15 s for 4K HDR, 6 s for 1080p).  Exporting HOME and
+# CUDA_CACHE_PATH turns that into a cache hit: the same playback starts in ~1 s.
+CUDA_CACHE_ENV_PATH = "/root/.nv/ComputeCache"
+CUDA_CACHE_MAXSIZE = "1073741824"
+CUDA_CACHE_DIR = P("root/.nv/ComputeCache")
+MEDIASRV_FFMPEG = P("usr/trim/lib/mediasrv/ffmpeg")
+MEDIASRV_LIB_PATH = P("usr/trim/lib/mediasrv/lib") + ":" + P("usr/trim/lib")
+# graph that loads both CUDA filter modules (scale_cuda + tonemap_cuda), the
+# same PTX embedded in libavfilter.so.11 that mediasrv uses in-process
+PREWARM_FILTER = (
+    "color=c=black:s=256x144:r=25:d=1,"
+    "setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc,"
+    "format=p010le,hwupload_cuda,scale_cuda=w=128:h=72:format=p010le,"
+    "tonemap_cuda=tonemap=bt2390:peak=100:desat=0:format=nv12,"
+    "hwdownload,format=nv12[o]"
+)
+
 DROPIN_BODY = (
     "[Service]\n"
     'Environment="LD_PRELOAD=/usr/local/lib/fnnv/fnnv_shim.so"\n'
     'Environment="FN_SHIM_MODE=rewrite"\n'
     'Environment="FN_SHIM_SWO=1"\n'
-)
+    'Environment="HOME=/root"\n'
+    'Environment="CUDA_CACHE_PATH=%s"\n'
+    'Environment="CUDA_CACHE_MAXSIZE=%s"\n'
+) % (CUDA_CACHE_ENV_PATH, CUDA_CACHE_MAXSIZE)
 
 # ---------------------------------------------------------------- helpers
 
@@ -290,6 +314,25 @@ def _mediasrv_version():
     return m[-1] if m else ""
 
 
+def _cuda_cache_state():
+    """Count compiled-kernel files in the CUDA compute cache directory."""
+    entries = 0
+    try:
+        for _dirpath, _dirs, files in os.walk(CUDA_CACHE_DIR):
+            for name in files:
+                if name != "index":
+                    entries += 1
+    except Exception:
+        pass
+    return {
+        "dir": CUDA_CACHE_DIR,
+        "exists": os.path.isdir(CUDA_CACHE_DIR),
+        "entries": entries,
+        # scale_cuda + tonemap_cuda produce several kernel entries on first run
+        "warm": entries >= 2,
+    }
+
+
 def _bundled_driver_info():
     """Driver installer (.run) shipped inside this package, if any."""
     paths = []
@@ -371,8 +414,11 @@ def detect():
     active_exists = os.path.isfile(ACTIVE_SO)
     dropin_exists = os.path.isfile(DROPIN)
     dropin_text = read_text(DROPIN) if dropin_exists else ""
-    dropin_ok = bool(dropin_exists and "LD_PRELOAD" in dropin_text and "fnnv_shim.so" in dropin_text)
+    dropin_fast = bool("HOME=/root" in dropin_text and "CUDA_CACHE_PATH=" in dropin_text)
+    dropin_ok = bool(dropin_exists and "LD_PRELOAD" in dropin_text and "fnnv_shim.so" in dropin_text
+                     and dropin_fast)
     loaded = _proc_loaded(mediasrv["pid"]) if mediasrv["active"] else False
+    cache = _cuda_cache_state()
 
     shim = {
         "payload_exists": payload_exists,
@@ -381,6 +427,8 @@ def detect():
         "active_md5": md5_file(ACTIVE_SO) if active_exists else "",
         "dropin_exists": dropin_exists,
         "dropin_ok": dropin_ok,
+        "dropin_fast_start": dropin_fast,
+        "cuda_cache": cache,
         "process_loaded": loaded,
         "process_check_skipped": loaded is None,
         "active_path": ACTIVE_SO,
@@ -394,6 +442,7 @@ def detect():
     ver = {
         "code": "unknown", "title": "", "message": "",
         "repair_needed": False, "can_apply": False, "can_restore": False,
+        "can_prewarm": False,
         "can_driver_install": False, "can_driver_repair": False,
     }
     if not mediasrv["exists"]:
@@ -412,12 +461,20 @@ def detect():
     else:
         # GPU + driver ready
         if shim["dropin_ok"] and shim["active_exists"] and loaded is not False:
+            if cache["warm"]:
+                fast_msg = "GPU 内核缓存已就绪，点击播放约 1 秒即可开始硬解/硬编。"
+            else:
+                fast_msg = "GPU 内核缓存尚未预热，首次播放仍会慢十几秒，建议点击“预热加速”（约 15 秒，仅一次）。"
             ver.update(code="patched", title="修复层已生效，无需修补",
-                       message="飞牛影音转码已走 GPU 硬解/硬编链路。如要恢复系统默认行为可点击“停止修补并还原”。",
-                       can_restore=True)
+                       message="飞牛影音转码已走 GPU 硬解/硬编链路。" + fast_msg
+                               + "如要恢复系统默认行为可点击“停止修补并还原”。",
+                       can_restore=True, can_prewarm=(not cache["warm"]))
         elif shim["dropin_exists"] or shim["active_exists"]:
+            hint = ""
+            if shim["dropin_exists"] and not shim["dropin_fast_start"] and "LD_PRELOAD" in dropin_text:
+                hint = "检测到旧版启动配置（缺少快速启动环境变量），"
             ver.update(code="incomplete", title="检测到需要修补（修复层未生效）",
-                       message="修复层文件或配置不完整，或 mediasrv 未加载修复层，请点击“启动修补”修复并重启服务。",
+                       message=hint + "修复层文件或配置不完整，或 mediasrv 未加载修复层，请点击“启动修补”修复并重启服务。",
                        repair_needed=True, can_apply=True, can_restore=True)
         else:
             ver.update(code="needs_repair", title="检测完成：需要修补",
@@ -540,6 +597,48 @@ def _wait_mediasrv(t, expect_loaded, timeout=15):
 
 
 # ---------------------------------------------------------------- actions
+def _prewarm_cuda_cache(t):
+    """JIT-compile the CUDA filter kernels once into the on-disk cache.
+
+    The CUDA driver compiles the PTX embedded in libavfilter (scale_cuda,
+    tonemap_cuda) for this GPU.  Without a cache that takes ~15 s of CPU time
+    on every playback (each playback is a fresh fork); with HOME /
+    CUDA_CACHE_PATH exported the result is reused and startup is ~1 s.
+    """
+    ff = MEDIASRV_FFMPEG
+    if not os.path.isfile(ff):
+        t.add("未找到 %s，跳过 GPU 内核缓存预热" % ff)
+        return False
+    try:
+        os.makedirs(CUDA_CACHE_DIR, exist_ok=True)
+    except Exception:
+        pass
+    before = _cuda_cache_state()["entries"]
+    t.add("预热 GPU 内核缓存（仅首次约需 15 秒，之后每次播放直接命中缓存）...")
+    cmd = (
+        'env HOME=/root CUDA_CACHE_PATH=%s CUDA_CACHE_MAXSIZE=%s LD_LIBRARY_PATH=%s "%s" '
+        '-hide_banner -v error -init_hw_device cuda=cu -filter_complex "%s" '
+        '-map "[o]" -frames:v 2 -f null -'
+        % (CUDA_CACHE_ENV_PATH, CUDA_CACHE_MAXSIZE, MEDIASRV_LIB_PATH, ff, PREWARM_FILTER)
+    )
+    t0 = time.time()
+    rc, out, err = sh(cmd, timeout=180)
+    dt = time.time() - t0
+    if rc != 0:
+        msg = clean_output(out + "\n" + err, 500)
+        t.add("预热命令返回 %s（%.1fs）%s" % (rc, dt, ("：" + msg) if msg else ""))
+        return False
+    after = _cuda_cache_state()
+    t.add("GPU 内核缓存预热完成：%.1fs，缓存条目 %d -> %d（%s）" % (
+        dt, before, after["entries"], after["dir"]))
+    return True
+
+
+def action_prewarm(t):
+    if not _prewarm_cuda_cache(t):
+        raise RuntimeError("GPU 内核缓存预热失败，请确认 NVIDIA 驱动正常（nvidia-smi 可用）")
+
+
 def action_apply(t):
     if not os.path.isfile(PAYLOAD):
         raise RuntimeError("修复文件缺失：%s（请重新安装本应用）" % PAYLOAD)
@@ -566,6 +665,12 @@ def action_apply(t):
     if ok:
         t.add("mediasrv 已加载修复层：active=%s pid=%s loaded=%s" % (
             state.get("active"), state.get("pid"), state.get("loaded")))
+        # best-effort: fill the CUDA kernel cache so the first click is fast too
+        try:
+            if not _prewarm_cuda_cache(t):
+                t.add("提示：内核缓存未预热成功，不影响硬解，仅首次播放会多等约 15 秒")
+        except Exception as exc:
+            t.add("提示：内核缓存预热异常（%s），不影响硬解" % exc)
         return
     # rollback
     t.add("修补未生效，开始回滚：active=%s pid=%s loaded=%s" % (
@@ -811,6 +916,7 @@ class Handler(BaseHTTPRequestHandler):
         routes = {
             "/api/repair/apply": ("repair_apply", action_apply),
             "/api/repair/restore": ("repair_restore", action_restore),
+            "/api/prewarm": ("prewarm", action_prewarm),
             "/api/driver/install": ("driver_install", action_driver_install),
             "/api/driver/repair": ("driver_repair", action_driver_repair),
         }

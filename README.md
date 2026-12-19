@@ -8,10 +8,15 @@
 
 | 版本 | 文件 | 大小 | md5 | 说明 |
 |---|---|---|---|---|
-| v2.1.0 | `fn-nvidia-shim-2.1.0.fpk` | 34,972 B | `a8d99e016681934d8af696cbe1550876` | 标准版：检测面板 + 一键修补/还原 + 驱动安装（调用应用中心 `Nvidia-Driver-580`） |
-| v2.2.0 | `fn-nvidia-shim-with-driver-2.2.0.fpk` | 396,601,720 B（约 378 MB） | `acef635df43526b0c03175eb7b236572` | **自带驱动版**：额外内置 NVIDIA 580.142 安装器，可离线安装驱动 |
+| v2.2.2 | `fn-nvidia-shim-2.2.2.fpk` | 38,502 B | `676faf5f110a58e9629e12f7dac23c69` | 标准版：起播加速（CUDA 内核缓存 + 自动预热，点击播放约 1 秒起硬解）+ 2.2.1 字幕/软解链修复 |
+| v2.2.2 | `fn-nvidia-shim-with-driver-2.2.2.fpk` | 396,604,827 B（约 378 MB） | `993aa0adc9e0235d332aacffcf286174` | **自带驱动版**：内置 NVIDIA 580.142 安装器，可离线安装驱动；功能同标准版 v2.2.2 |
+| v2.2.1 | `fn-nvidia-shim-2.2.1.fpk` | 36,405 B | `a678784b761ad0fd5c144468d6ece762` | 修复 8-bit 源字幕烧录格式不匹配、软件解码帧链 `hwupload` 改写两处缺陷 |
+| v2.2.0 | `fn-nvidia-shim-with-driver-2.2.0.fpk` | 396,601,720 B（约 378 MB） | `acef635df43526b0c03175eb7b236572` | 首个**自带驱动版**（旧 shim） |
+| v2.1.0 | `fn-nvidia-shim-2.1.0.fpk` | 34,972 B | `a8d99e016681934d8af696cbe1550876` | 首个带图形面板的标准版 |
 
-两个包 appname 都是 `fn-nvidia-shim`，互斥，装哪个就以哪个运行（切换需先卸载旧版）。源码当前版本为 **2.2.0**（含自带驱动能力），按下方「重新编译」可自行打标准版或自带驱动版。
+两个包 appname 都是 `fn-nvidia-shim`，互斥，装哪个就以哪个运行（切换需先卸载旧版）。源码当前版本为 **2.2.2**，按下方「重新编译」可自行打标准版或自带驱动版。
+
+> 从旧版升级：应用中心里直接再装 2.2.2（或卸载后重装）。旧版（≤2.2.1）的启动配置缺少快速启动环境变量，面板会提示「检测到旧版启动配置」，再点一次「启动修补」即可写入新配置并自动预热内核缓存（一次性约 15 秒）。
 
 ## 解决什么问题
 
@@ -54,7 +59,7 @@ mediasrv 的 NVIDIA 转码滤镜链模板基于 Vulkan（`scale_vulkan=...:tonem
 2. 按结论横幅操作：
    - **检测完成：需要修补** → 点「启动修补」；
    - **请先安装/修复显卡驱动** → 点「安装正确显卡驱动（Nvidia-Driver-580）」（自带驱动版则为「安装显卡驱动（包内自带 580.142，离线）」）或「修复并切换到 580 驱动」；
-   - **修复层已生效，无需修补** → 已是硬解链路；
+   - **修复层已生效，无需修补** → 已是硬解链路（若提示内核缓存未预热，点「预热加速」约 15 秒，仅一次）；
 3. 需要恢复系统默认行为：点「停止修补并还原」；卸载应用则完整清理。
 
 ### 检测逻辑（简要）
@@ -62,7 +67,7 @@ mediasrv 的 NVIDIA 转码滤镜链模板基于 Vulkan（`scale_vulkan=...:tonem
 - **GPU**：`nvidia-smi` 读取型号/驱动/显存；无驱动时读 `/sys/bus/pci/devices` 的 NVIDIA PCI 设备判断硬件存在
 - **驱动**：要求 580 系列（`Nvidia-Driver-580`）。未安装 / 版本不匹配（如 610）/ 已装但不可用 → 分别给出安装或修复动作
 - **mediasrv**：unit 是否存在、active、PID、版本（`/usr/trim/logs/mediasrv.log`）
-- **修复层**：payload 是否存在、`.so` 是否部署、drop-in 是否有效、mediasrv 进程 `/proc/<pid>/maps` 是否已加载 `fnnv_shim.so`
+- **修复层**：payload 是否存在、`.so` 是否部署、drop-in 是否有效（含快速启动环境变量 `HOME=/root`、`CUDA_CACHE_PATH`）、GPU 内核缓存是否已预热、mediasrv 进程 `/proc/<pid>/maps` 是否已加载 `fnnv_shim.so`
 - **日志**：本次启动以来的 `errno -12` / `abort` / transfer 等错误
 - **结论优先级**：环境不支持 → 无 NVIDIA 显卡 → 驱动未就绪 → 需要修补 → 修复层不完整 → 已生效
 
@@ -74,6 +79,7 @@ mediasrv 的 NVIDIA 转码滤镜链模板基于 Vulkan（`scale_vulkan=...:tonem
 | GET | `/api/status` | 完整检测结果 + 结论（verdict） |
 | POST | `/api/repair/apply` | 手动启动修补（需请求头 `X-FNNV: 1`） |
 | POST | `/api/repair/restore` | 停止修补并还原 |
+| POST | `/api/prewarm` | 预热 GPU 内核缓存（仅一次，约 15 秒；已预热时 0.5 秒返回） |
 | POST | `/api/driver/install` | 安装显卡驱动（有内置驱动优先离线安装，否则装 `Nvidia-Driver-580`） |
 | POST | `/api/driver/repair` | 用 `nvidia-runtime-switch 580` 修复驱动并恢复服务 |
 | GET | `/api/task?id=<id>` | 查询任务状态与实时日志 |
@@ -117,10 +123,26 @@ mediasrv 的 NVIDIA 转码滤镜链模板基于 Vulkan（`scale_vulkan=...:tonem
 | v2.1.0 桌面集成 | 状态 `running`；`ui/config` + 图标 + `app.sock`（0666）正常；`/app/fn-nvidia-shim` 返回 HTML 200；`main stop/status/start` 返回码 3/0 |
 | v2.2.0 自带驱动 | `driver.bundled=true / 580.142`；界面离线安装 38 秒完成，`nvidia-smi` 校验 `Quadro P620 / 580.142`；修补与转码正常 |
 
+### 起播速度优化实测（v2.2.2，Quadro P620）
+
+**根因**：`mediasrv.service` 默认没有 `HOME` 环境变量，CUDA 驱动找不到 `~/.nv/ComputeCache`，于是每个播放进程（每次点击都是一次新 fork）都要在 CPU 上把 `scale_cuda` / `tonemap_cuda` 的 PTX 重新 JIT 一遍。`gdb` 采样确认耗时线程停在 `libnvidia-ptxjitcompiler`；4K HDR 需 15.5 s（scale + tonemap），1080p H.264 需 6.0 s（scale）。
+
+**修复**：drop-in 增加 `HOME=/root`、`CUDA_CACHE_PATH=/root/.nv/ComputeCache`、`CUDA_CACHE_MAXSIZE=1073741824`，并在「启动修补」成功后自动预热一次缓存（`ffmpeg` 跑一次 `scale_cuda + tonemap_cuda` 小图，首次约 15.5 s，之后 0.5 s）。
+
+| 场景 | 优化前 getPlayLink | 优化后 getPlayLink | 点击 → 首个分片可播 |
+|---|---|---|---|
+| 4K HEVC 10bit HDR（DV P7）+ PGS 字幕 → 720p | 15,559 ms | ~1,000 ms | 1.6 s（原 ~16.5 s） |
+| 1080p H.264 + PGS 字幕 → 720p | 6,025 ms | ~950 ms | 1.4–1.7 s（原 ~6.4 s） |
+| 4K HEVC 10bit HDR 无字幕 → 720p | 15,094 ms | ~880–1,040 ms | 1.1–1.7 s |
+
+- 冷缓存路径已验证：清空 `/root/.nv/ComputeCache` → 面板「启动修补」= 19.1 s（重启 2 s + 预热 15.5 s）→ 之后每次点击播放均 ~1 s 命中缓存，GPU 硬解/硬编正常
+- 旧版 drop-in 被识别为 `incomplete` 并提示「检测到旧版启动配置」，点一次「启动修补」即修复（3.5 s）
+- 重启/开机后缓存仍有效（位于 `/root/.nv/ComputeCache`，约 6.9 MB），无需重复预热
+
 ## 重装 NAS 后
 
-1. 安装 `fn-nvidia-shim-with-driver-2.2.0.fpk`（或标准版 + 应用中心 `Nvidia-Driver-580`）
-2. 打开面板 → 驱动缺失点「安装显卡驱动（包内自带 580.142）」→ 驱动 OK 后点「启动修补」
+1. 安装 `fn-nvidia-shim-with-driver-2.2.2.fpk`（或标准版 + 应用中心 `Nvidia-Driver-580`）
+2. 打开面板 → 驱动缺失点「安装显卡驱动（包内自带 580.142）」→ 驱动 OK 后点「启动修补」（会自动预热内核缓存，约 15 秒，只需一次）
 
 > **P620 等 Pascal 卡只能用 580.xx**，不要切换到 610 驱动。
 
@@ -149,16 +171,16 @@ systemctl daemon-reload && systemctl restart mediasrv
 ```
 fnnv_shim.c                     修复层 shim 源码（LD_PRELOAD）
 fpk/                            fpk 工程目录
-  manifest                      appname=fn-nvidia-shim, version=2.2.0, 桌面/端口字段
-  app/bin/fnnv_shim.so          编译产物 payload（30720 B, md5 e89cc558...）
-  app/server/app.py             后端：检测 + 任务 + 修补/还原/驱动（TCP 18080 + app.sock）
+  manifest                      appname=fn-nvidia-shim, version=2.2.2, 桌面/端口字段
+  app/bin/fnnv_shim.so          编译产物 payload（30720 B, md5 4c543cef...）
+  app/server/app.py             后端：检测 + 任务 + 修补/还原/预热/驱动（TCP 18080 + app.sock）
   app/www/index.html            前端单页界面（兼容 /app/fn-nvidia-shim 前缀）
   app/ui/config + images/       桌面图标与统一网关入口
   cmd/                          install / upgrade / uninstall / main 钩子（标准 fnOS 生命周期）
   config/, wizard/, ICON*.PNG   权限、安装向导、图标
 tools/pack_fpk.py               本地打包（等价 fnpack build --nosign，流式，支持 --driver / --override）
 tools/build_shim.sh             编译 shim（原生 gcc 或 USE_DOCKER=1）
-tools/test_ui_mock.py           后端 mock 测试（5 个场景，无 NAS 可跑）
+tools/test_ui_mock.py           后端 mock 测试（6 个场景，无 NAS 可跑）
 up.py                           SSH 上传并执行命令的部署小工具（连接信息走环境变量）
 ```
 
@@ -168,12 +190,12 @@ up.py                           SSH 上传并执行命令的部署小工具（�
 # 1) 修复层 shim（产物写入 fpk/app/bin/fnnv_shim.so）
 ./tools/build_shim.sh              # 或 USE_DOCKER=1 ./tools/build_shim.sh
 
-# 2) 标准版 fpk（版本取 fpk/manifest，当前 2.2.0）
+# 2) 标准版 fpk（版本取 fpk/manifest，当前 2.2.2）
 python tools/pack_fpk.py --out fn-nvidia-shim.fpk
 
 # 3) 自带驱动版（在 NAS 或任何有 580.142.run 的 Linux 环境）
 python3 tools/pack_fpk.py --driver /vol1/@appcenter/Nvidia-Driver-580/NVIDIA-Linux-x86_64-580.142.run \
-  --override version=2.2.0 \
+  --override version=2.2.2 \
   --override 'display_name=NVIDIA 硬解修复（自带驱动）' \
   --override 'desc=带图形界面并内置 NVIDIA 580.142 驱动的飞牛影音硬解修复...' \
   --out fn-nvidia-shim-with-driver.fpk
@@ -191,6 +213,10 @@ MIT，见 [LICENSE](LICENSE)。
 
 ## 更新记录
 
+- **2.2.2（2026-12-19）** 起播加速（点击播放约 1 秒开始硬解，原 6–15 秒）：
+  1. drop-in 增加 `HOME=/root`、`CUDA_CACHE_PATH=/root/.nv/ComputeCache`、`CUDA_CACHE_MAXSIZE=1073741824`，让 CUDA 驱动复用磁盘上的 JIT 内核缓存，不再每次播放都在 CPU 上重新编译 `scale_cuda` / `tonemap_cuda` 的 PTX。
+  2. 「启动修补」成功后自动预热内核缓存（一次性约 15 秒），重装 NAS 后第一次播放同样是秒开；面板新增「GPU 内核缓存」状态与「预热加速」按钮（`POST /api/prewarm`）。
+  3. 旧版 drop-in 自动识别为 `incomplete` 并提示重新应用；安装/升级钩子改为 `restart`，升级后旧界面进程不会再残留旧版本。
 - **2.2.1（2026-12-19）** 修复 shim 两处滤镜链改写缺陷：
   1. 软件帧输入链（`format=p010le,hwupload@vulkan_upload,scale_vulkan=...`，出现在 NVDEC 无法解码、需软件解码的片源，如 H.264 High 10）：此前 SWO 模式把 `hwupload@vulkan_upload` 一律替换为 `null`，导致 `scale_cuda` 收到软件帧、图配置报 `-38 ENOSYS`；现对非字幕链改为 `hwupload_cuda`，字幕链仍为 `null`。
   2. SWO 字幕合成链结尾此前硬编码 `format=p010le`：8-bit SDR 片源烧录 DVD/PGS 字幕时输出 10-bit 帧与编码器（nv12/8-bit）不匹配，`avcodec_open2` 失败 `-38`；现按原链目标格式输出（`nv12` / `p010le` 跟随 `scale_vulkan format=...`）。

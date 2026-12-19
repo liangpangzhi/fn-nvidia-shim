@@ -212,6 +212,7 @@
         <div class="fchip" id="chipActive"><span class="mark">?</span><span>已部署的 .so</span></div>
         <div class="fchip" id="chipDropin"><span class="mark">?</span><span>systemd 启动配置</span></div>
         <div class="fchip" id="chipLoaded"><span class="mark">?</span><span>进程已加载</span></div>
+        <div class="fchip" id="chipCache"><span class="mark">?</span><span>GPU 内核缓存</span></div>
       </div>
       <div class="card-actions" id="shimActions"></div>
     </section>
@@ -303,6 +304,14 @@
     } else {
       setChip($("chipLoaded"), loaded ? "yes" : "no", loaded ? "✓" : "–", "进程已加载");
     }
+    var cc = shim.cuda_cache || {};
+    if (cc.warm) {
+      setChip($("chipCache"), "yes", "✓", "GPU 内核缓存已就绪（" + (cc.entries || 0) + " 项）");
+    } else if (shim.dropin_fast_start) {
+      setChip($("chipCache"), "warn", "!", "GPU 内核缓存未预热");
+    } else {
+      setChip($("chipCache"), "no", "–", "GPU 内核缓存未预热");
+    }
   }
 
   function addBtn(container, label, cls, action, enabled) {
@@ -340,6 +349,10 @@
     if (v.can_driver_repair) {
       addBtn(va, "修复并切换到 580 驱动", "btn-blue", "/api/driver/repair", busyOff);
       addBtn(ga, "修复驱动", "btn-blue btn-sm", "/api/driver/repair", busyOff);
+    }
+    if (v.can_prewarm) {
+      addBtn(va, "预热加速（约 15 秒，仅一次）", "btn-ghost", "/api/prewarm", busyOff);
+      addBtn(sa, "预热加速", "btn-ghost btn-sm", "/api/prewarm", busyOff);
     }
     if (!va.children.length && v.code === "patched") {
       var span = document.createElement("span");
@@ -408,6 +421,7 @@
     renderActions(v);
 
     // details
+    var cc = shim.cuda_cache || {};
     var rows = [
       ["检测结论", v.code + " — " + (v.title || "")],
       ["GPU（nvidia-smi）", g.found ? (g.name + " / " + g.driver_version + " / " + g.memory_total) : ("未就绪 " + (g.error || ""))],
@@ -420,7 +434,9 @@
       ["mediasrv 版本", m.version || "未知"],
       ["修复 payload", shim.payload_exists ? shim.payload_path + " (md5 " + shim.payload_md5 + ")" : "缺失"],
       ["已部署 .so", shim.active_exists ? shim.active_path + " (md5 " + shim.active_md5 + ")" : "未部署"],
-      ["systemd drop-in", shim.dropin_exists ? shim.dropin_path + (shim.dropin_ok ? " (有效)" : " (内容异常)") : "未配置"],
+      ["systemd drop-in", shim.dropin_exists ? shim.dropin_path + (shim.dropin_ok ? " (有效)" : " (内容异常或为旧版)") : "未配置"],
+      ["快速启动环境", shim.dropin_fast_start ? "已启用（HOME + CUDA_CACHE_PATH）" : "未启用"],
+      ["GPU 内核缓存", (cc.exists ? cc.dir : (cc.dir || "未创建")) + " · 条目 " + (cc.entries || 0) + (cc.warm ? " · 已预热" : " · 未预热")],
       ["进程加载修复层", shim.process_check_skipped ? "未校验（非 /proc 环境）" : (shim.process_loaded ? "是" : "否")],
       ["本次启动错误数", String(lg.session_error_count || 0)]
     ];
@@ -450,6 +466,7 @@
   var ACTION_TITLES = {
     "/api/repair/apply": "启动修补（应用修复层）",
     "/api/repair/restore": "停止修补并还原",
+    "/api/prewarm": "预热 GPU 内核缓存（加速首次播放）",
     "/api/driver/install": "安装显卡驱动（Nvidia-Driver-580）",
     "/api/driver/repair": "修复并切换到 580 驱动"
   };
