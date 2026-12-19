@@ -36,5 +36,15 @@ chmod 755 "$TARGET/server/app.py" 2>/dev/null || true
 # (best effort; the desktop icon starts it on demand too)
 TRIM_APPDEST="$TARGET" /bin/bash "$HERE/main" restart >/dev/null 2>&1 || \
     echo "$TAG WARN: Web UI not started yet; open the desktop icon to start it"
-echo "$TAG OK: Web UI ready (desktop icon / app center open / port 18080); shim not applied automatically"
+
+# Auto-enable mediasrv CPU decoding fallback (cpu.allowDecoding=true) so files
+# NVDEC cannot decode (e.g. H.264 10-bit Hi10P) software-decode and still get
+# GPU scaling/encoding instead of failing with init_video_stream_map error.
+CPU_OUT="$("$PY" "$TARGET/server/app.py" --ensure-cpu-decode 2>&1 | tail -n 1)"
+if [ -n "$CPU_OUT" ]; then
+    echo "$CPU_OUT"
+else
+    echo "$TAG WARN: could not auto-enable CPU decoding fallback (enable it in the panel)"
+fi
+echo "$TAG OK: Web UI ready (desktop icon / app center open / port 18080); CPU decode fallback enabled; shim not applied automatically"
 exit 0

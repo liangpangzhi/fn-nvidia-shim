@@ -203,6 +203,8 @@
       <div class="row"><span class="k">进程 PID</span><span class="v mono" id="srvPid">—</span></div>
       <div class="row"><span class="k">服务版本</span><span class="v mono" id="srvVer">—</span></div>
       <div class="row"><span class="k">修复层加载</span><span class="v" id="procLoaded">—</span></div>
+      <div class="row"><span class="k">CPU 解码（软解兜底）</span><span class="v" id="cpuAllow">—</span></div>
+      <div class="card-actions" id="srvActions"></div>
     </section>
 
     <section class="card">
@@ -213,6 +215,7 @@
         <div class="fchip" id="chipDropin"><span class="mark">?</span><span>systemd 启动配置</span></div>
         <div class="fchip" id="chipLoaded"><span class="mark">?</span><span>进程已加载</span></div>
         <div class="fchip" id="chipCache"><span class="mark">?</span><span>GPU 内核缓存</span></div>
+        <div class="fchip" id="chipCpu"><span class="mark">?</span><span>CPU 软解兜底</span></div>
       </div>
       <div class="card-actions" id="shimActions"></div>
     </section>
@@ -242,7 +245,7 @@
 
   <footer>
     <div>访问地址：<code id="uiUrl">http://&lt;NAS-IP&gt;:18080</code> · 所有操作仅在本机执行，不会上传任何数据。</div>
-    <div>提示：安装后默认不修改飞牛影音，需先「检测」确认需要修补，再手动点击「启动修补」；随时可「停止修补并还原」。</div>
+    <div>提示：安装后会自动开启「允许 CPU 解码（软解兜底）」，不修改飞牛影音其他配置；需先「检测」确认需要修补，再手动点击「启动修补」；随时可「停止修补并还原」。</div>
   </footer>
 </div>
 <div class="toast" id="toast"></div>
@@ -290,7 +293,7 @@
     el.querySelector("span:last-child").textContent = text;
   }
 
-  function renderChips(shim) {
+  function renderChips(shim, cpu) {
     setChip($("chipPayload"), shim.payload_exists ? "yes" : "no",
       shim.payload_exists ? "✓" : "–", "修复文件（payload）" + (shim.payload_exists ? "" : " 缺失"));
     setChip($("chipActive"), shim.active_exists ? "yes" : "no",
@@ -312,6 +315,11 @@
     } else {
       setChip($("chipCache"), "no", "–", "GPU 内核缓存未预热");
     }
+    if (cpu && cpu.allow_decoding) {
+      setChip($("chipCpu"), "yes", "✓", "CPU 软解兜底已开启");
+    } else {
+      setChip($("chipCpu"), "warn", "!", "CPU 软解兜底未开启");
+    }
   }
 
   function addBtn(container, label, cls, action, enabled) {
@@ -328,6 +336,7 @@
     var va = $("vActions"); va.innerHTML = "";
     var ga = $("gpuActions"); ga.innerHTML = "";
     var sa = $("shimActions"); sa.innerHTML = "";
+    var sva = $("srvActions"); sva.innerHTML = "";
     var busyOff = !st.busy;
 
     if (v.can_apply) {
@@ -353,6 +362,13 @@
     if (v.can_prewarm) {
       addBtn(va, "预热加速（约 15 秒，仅一次）", "btn-ghost", "/api/prewarm", busyOff);
       addBtn(sa, "预热加速", "btn-ghost btn-sm", "/api/prewarm", busyOff);
+    }
+    if (v.can_cpu_enable) {
+      if (v.code === "patched") addBtn(va, "允许 CPU 解码（软解兜底）", "btn-ghost", "/api/cpu/enable", busyOff);
+      addBtn(sva, "允许 CPU 解码", "btn-ghost btn-sm", "/api/cpu/enable", busyOff);
+    }
+    if (v.can_cpu_disable) {
+      addBtn(sva, "关闭 CPU 软解", "btn-ghost btn-sm", "/api/cpu/disable", busyOff);
     }
     if (!va.children.length && v.code === "patched") {
       var span = document.createElement("span");
@@ -396,7 +412,11 @@
     } else {
       $("procLoaded").innerHTML = shim.process_loaded ? '<span class="ok">已加载 fnnv_shim.so</span>' : '<span class="dim">未加载</span>';
     }
-    renderChips(shim);
+    var cpu = s.cpu || {};
+    $("cpuAllow").innerHTML = cpu.allow_decoding
+      ? '<span class="ok">已开启（NVDEC 不支持的片源自动软解）</span>'
+      : '<span class="warn">未开启（H.264 10-bit 等片源会播放失败）</span>';
+    renderChips(shim, cpu);
 
     // logs
     var lg = s.logs || {};
@@ -437,6 +457,7 @@
       ["systemd drop-in", shim.dropin_exists ? shim.dropin_path + (shim.dropin_ok ? " (有效)" : " (内容异常或为旧版)") : "未配置"],
       ["快速启动环境", shim.dropin_fast_start ? "已启用（HOME + CUDA_CACHE_PATH）" : "未启用"],
       ["GPU 内核缓存", (cc.exists ? cc.dir : (cc.dir || "未创建")) + " · 条目 " + (cc.entries || 0) + (cc.warm ? " · 已预热" : " · 未预热")],
+      ["CPU 软解兜底", (cpu.allow_decoding ? "已开启（cpu.allowDecoding=true）" : "未开启（cpu.allowDecoding=false）") + " · " + (cpu.conf_path || "")],
       ["进程加载修复层", shim.process_check_skipped ? "未校验（非 /proc 环境）" : (shim.process_loaded ? "是" : "否")],
       ["本次启动错误数", String(lg.session_error_count || 0)]
     ];
@@ -467,6 +488,8 @@
     "/api/repair/apply": "启动修补（应用修复层）",
     "/api/repair/restore": "停止修补并还原",
     "/api/prewarm": "预热 GPU 内核缓存（加速首次播放）",
+    "/api/cpu/enable": "允许 CPU 解码（软解兜底）",
+    "/api/cpu/disable": "关闭 CPU 软解兜底",
     "/api/driver/install": "安装显卡驱动（Nvidia-Driver-580）",
     "/api/driver/repair": "修复并切换到 580 驱动"
   };

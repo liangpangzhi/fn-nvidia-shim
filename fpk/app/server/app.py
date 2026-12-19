@@ -9,6 +9,8 @@ Serves the management page and exposes a small JSON API:
   POST /api/repair/apply      manually enable the CUDA rewrite shim
   POST /api/repair/restore    remove the shim, restore stock mediasrv
   POST /api/prewarm           pre-compile the CUDA filter kernels into the cache
+  POST /api/cpu/enable        allow mediasrv CPU (software) decoding fallback
+  POST /api/cpu/disable       disallow CPU decoding fallback
   POST /api/driver/install    install the correct NVIDIA driver app
   POST /api/driver/repair     re-select the 580 driver runtime (repair)
   GET  /api/task?id=...
@@ -34,7 +36,7 @@ import socket
 import socketserver
 
 APP_NAME = "fn-nvidia-shim"
-APP_VERSION = "2.2.2"
+APP_VERSION = "2.2.3"
 UI_DIR = os.path.dirname(os.path.abspath(__file__))
 
 ROOT = os.environ.get("FNV_ROOT", "").rstrip("/\\")
@@ -76,6 +78,8 @@ ACTIVE_SO = os.path.join(LIB_DIR, "fnnv_shim.so")
 DROPIN_DIR = P("etc/systemd/system/mediasrv.service.d")
 DROPIN = os.path.join(DROPIN_DIR, "10-fnnv-shim.conf")
 MEDIASRV_LOG = P("usr/trim/logs/mediasrv.log")
+MEDIASRV_CONF = P("usr/trim/etc/mediasrv.conf")
+MEDIASRV_SOCKET = P("var/run/mediasrv.socket")
 APPCENTER_CLI = P("usr/trim/bin/appcenter-cli")
 
 DRIVER_APP = "Nvidia-Driver-580"
@@ -179,6 +183,14 @@ def sh(cmd, timeout=60):
                         os.makedirs(os.path.dirname(tpath), exist_ok=True)
                         with open(tpath, "w", encoding="utf-8") as tf:
                             tf.write("1")
+                    except Exception:
+                        pass
+                for rel, content in (rule.get("write") or {}).items():
+                    try:
+                        tpath = rel if os.path.isabs(rel) else P(rel)
+                        os.makedirs(os.path.dirname(tpath), exist_ok=True)
+                        with open(tpath, "w", encoding="utf-8", newline="") as wf:
+                            wf.write(content)
                     except Exception:
                         pass
                 return int(rule.get("rc", 0)), rule.get("out", ""), rule.get("err", "")
@@ -333,6 +345,132 @@ def _cuda_cache_state():
     }
 
 
+def _cpu_decode_state():
+    """mediasrv cpu.allowDecoding: may it fall back to the CPU decoder?
+
+    NVDEC on Pascal (and many other GPUs) cannot decode H.264 10-bit
+    (Hi10P).  With allowDecoding=false mediasrv reports "using software
+    decoder" and then aborts with init_video_stream_map error 68157456, so
+    getPlayLink fails before ffmpeg is even started.  Setting it to true lets
+    mediasrv software-decode such files and hand the frames to the GPU for
+    scaling/encoding (the shim already uploads software frames to CUDA).
+    """
+    exists = os.path.isfile(MEDIASRV_CONF)
+    allow = False
+    if exists:
+        try:
+            conf = json.loads(read_text(MEDIASRV_CONF) or "{}")
+            cpu = conf.get("cpu") if isinstance(conf, dict) else None
+            if isinstance(cpu, dict):
+                allow = bool(cpu.get("allowDecoding", False))
+        except Exception:
+            allow = False
+    return {
+        "allow_decoding": allow,
+        "conf_path": MEDIASRV_CONF,
+        "conf_exists": exists,
+        "socket_exists": os.path.exists(MEDIASRV_SOCKET),
+    }
+
+
+def _mediasrv_request(payload, timeout=10):
+    """POST a JSON request to mediasrv's unix socket; returns (ok, raw)."""
+    import http.client
+
+    if not os.path.exists(MEDIASRV_SOCKET):
+        return False, "未找到 mediasrv socket（%s）" % MEDIASRV_SOCKET
+
+    class _UnixHTTPConnection(http.client.HTTPConnection):
+        def __init__(self, path, timeout):
+            http.client.HTTPConnection.__init__(self, "localhost", timeout=timeout)
+            self._unix_path = path
+
+        def connect(self):
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.settimeout(self.timeout)
+            s.connect(self._unix_path)
+            self.sock = s
+
+    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    conn = _UnixHTTPConnection(MEDIASRV_SOCKET, timeout)
+    try:
+        conn.request("POST", "/api/v1/media", body=data, headers={
+            "Content-Type": "application/json", "Content-Length": str(len(data))})
+        resp = conn.getresponse()
+        raw = resp.read().decode("utf-8", "replace")
+        if resp.status != 200:
+            return False, "HTTP %s: %s" % (resp.status, raw[:200])
+        return True, raw
+    except Exception as exc:
+        return False, str(exc)
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def _mediasrv_cpu_setting(allow, timeout=10):
+    """Persist mediasrv cpu.allowDecoding via its own API; returns (ok, msg)."""
+    if os.environ.get("FNV_MOCK_FILE"):
+        rc, out, err = sh("mediasrv cpuSetting allowDecoding=%s" % (
+            "true" if allow else "false"), timeout=timeout)
+        return (rc == 0 and '"result":"succ"' in (out or "")), ((out or err or "").strip())
+    ok, raw = _mediasrv_request({"req": "media.cpuSetting", "allowDecoding": bool(allow)}, timeout)
+    if not ok:
+        return False, raw
+    try:
+        resp = json.loads(raw)
+    except Exception:
+        return False, "响应解析失败：%s" % raw[:160]
+    if isinstance(resp, dict) and resp.get("result") == "succ":
+        return True, ""
+    return False, "mediasrv 返回：%s" % raw[:160]
+
+
+def _write_cpu_allow_conf(allow):
+    """Last-resort fallback: edit mediasrv.conf directly (service stopped)."""
+    try:
+        os.makedirs(os.path.dirname(MEDIASRV_CONF), exist_ok=True)
+        conf = {}
+        if os.path.isfile(MEDIASRV_CONF):
+            try:
+                conf = json.loads(read_text(MEDIASRV_CONF) or "{}")
+            except Exception:
+                conf = {}
+        if not isinstance(conf, dict):
+            conf = {}
+        cpu = conf.get("cpu")
+        if not isinstance(cpu, dict):
+            cpu = {}
+            conf["cpu"] = cpu
+        cpu["allowDecoding"] = bool(allow)
+        tmp = MEDIASRV_CONF + ".fnnv.tmp"
+        with open(tmp, "w", encoding="utf-8", newline="") as f:
+            f.write(json.dumps(conf, ensure_ascii=False, separators=(",", ":")))
+        os.replace(tmp, MEDIASRV_CONF)
+        return True
+    except Exception:
+        return False
+
+
+def _ensure_cpu_decode(allow=True):
+    """Enable/disable CPU fallback idempotently; returns (ok, message)."""
+    state = _cpu_decode_state()
+    if state["allow_decoding"] == bool(allow):
+        return True, "已是%s状态（cpu.allowDecoding=%s）" % ("开启" if allow else "关闭", "true" if allow else "false")
+    ok, msg = _mediasrv_cpu_setting(allow)
+    if ok and _cpu_decode_state()["allow_decoding"] == bool(allow):
+        return True, "已%s CPU 软解兜底（cpu.allowDecoding=%s）" % (
+            "开启" if allow else "关闭", "true" if allow else "false")
+    if ok:
+        msg = "mediasrv 返回成功但配置未变化"
+    if not _is_active("mediasrv") or not os.path.exists(MEDIASRV_SOCKET):
+        if _write_cpu_allow_conf(allow):
+            return True, "已直接写入 %s（mediasrv 启动后生效）" % MEDIASRV_CONF
+    return False, msg or "mediasrv 未响应"
+
+
 def _bundled_driver_info():
     """Driver installer (.run) shipped inside this package, if any."""
     paths = []
@@ -437,12 +575,14 @@ def detect():
     }
 
     logs = _session_errors()
+    cpu = _cpu_decode_state()
 
     # ---- verdict ------------------------------------------------------
     ver = {
         "code": "unknown", "title": "", "message": "",
         "repair_needed": False, "can_apply": False, "can_restore": False,
         "can_prewarm": False,
+        "can_cpu_enable": False, "can_cpu_disable": False,
         "can_driver_install": False, "can_driver_repair": False,
     }
     if not mediasrv["exists"]:
@@ -465,8 +605,12 @@ def detect():
                 fast_msg = "GPU 内核缓存已就绪，点击播放约 1 秒即可开始硬解/硬编。"
             else:
                 fast_msg = "GPU 内核缓存尚未预热，首次播放仍会慢十几秒，建议点击“预热加速”（约 15 秒，仅一次）。"
+            if cpu["allow_decoding"]:
+                cpu_msg = "CPU 软解兜底已开启（NVDEC 不支持的片源自动软解）。"
+            else:
+                cpu_msg = "CPU 软解兜底未开启：H.264 10-bit 等 NVDEC 不支持的片源会播放失败，建议点击“允许 CPU 解码”。"
             ver.update(code="patched", title="修复层已生效，无需修补",
-                       message="飞牛影音转码已走 GPU 硬解/硬编链路。" + fast_msg
+                       message="飞牛影音转码已走 GPU 硬解/硬编链路。" + fast_msg + cpu_msg
                                + "如要恢复系统默认行为可点击“停止修补并还原”。",
                        can_restore=True, can_prewarm=(not cache["warm"]))
         elif shim["dropin_exists"] or shim["active_exists"]:
@@ -487,6 +631,8 @@ def detect():
             ver["can_driver_install"] = True
         elif d_status in ("broken", "mismatch"):
             ver["can_driver_repair"] = True
+        ver["can_cpu_enable"] = not cpu["allow_decoding"]
+        ver["can_cpu_disable"] = bool(cpu["allow_decoding"])
 
     return {
         "ok": True,
@@ -499,6 +645,7 @@ def detect():
         "bundled_driver": bundled,
         "mediasrv": mediasrv,
         "shim": shim,
+        "cpu": cpu,
         "logs": logs,
         "verdict": ver,
     }
@@ -671,6 +818,15 @@ def action_apply(t):
                 t.add("提示：内核缓存未预热成功，不影响硬解，仅首次播放会多等约 15 秒")
         except Exception as exc:
             t.add("提示：内核缓存预热异常（%s），不影响硬解" % exc)
+        # best-effort: allow CPU decoding fallback (H.264 10-bit Hi10P etc.)
+        try:
+            okc, msgc = _ensure_cpu_decode(True)
+            if okc:
+                t.add("CPU 软解兜底：" + msgc)
+            else:
+                t.add("提示：自动开启 CPU 软解兜底失败（%s），可在面板点“允许 CPU 解码”" % msgc)
+        except Exception as exc:
+            t.add("提示：自动开启 CPU 软解兜底异常（%s）" % exc)
         return
     # rollback
     t.add("修补未生效，开始回滚：active=%s pid=%s loaded=%s" % (
@@ -709,6 +865,21 @@ def action_restore(t):
             state.get("active"), state.get("pid"), state.get("loaded")))
     t.add("已还原系统默认转码链路：active=%s pid=%s loaded=%s" % (
         state.get("active"), state.get("pid"), state.get("loaded")))
+
+
+def action_cpu_enable(t):
+    ok, msg = _ensure_cpu_decode(True)
+    t.add(msg)
+    if not ok:
+        raise RuntimeError("开启 CPU 软解兜底失败：%s" % msg)
+    t.add("NVDEC 不支持的片源（如 H.264 10-bit）将自动使用 CPU 软解 + GPU 编码")
+
+
+def action_cpu_disable(t):
+    ok, msg = _ensure_cpu_decode(False)
+    t.add(msg)
+    if not ok:
+        raise RuntimeError("关闭 CPU 软解兜底失败：%s" % msg)
 
 
 def _start_core_services(t):
@@ -917,6 +1088,8 @@ class Handler(BaseHTTPRequestHandler):
             "/api/repair/apply": ("repair_apply", action_apply),
             "/api/repair/restore": ("repair_restore", action_restore),
             "/api/prewarm": ("prewarm", action_prewarm),
+            "/api/cpu/enable": ("cpu_enable", action_cpu_enable),
+            "/api/cpu/disable": ("cpu_disable", action_cpu_disable),
             "/api/driver/install": ("driver_install", action_driver_install),
             "/api/driver/repair": ("driver_repair", action_driver_repair),
         }
@@ -994,5 +1167,37 @@ def main():
         pass
 
 
+def cli_ensure_cpu_decode():
+    """Called by install/upgrade hooks: auto-enable CPU fallback on install."""
+    state = _cpu_decode_state()
+    if state["allow_decoding"]:
+        print("[fn-nvidia-shim] CPU 软解兜底已开启（cpu.allowDecoding=true）")
+        return 0
+    ok, msg = _mediasrv_cpu_setting(True)
+    if ok and _cpu_decode_state()["allow_decoding"]:
+        print("[fn-nvidia-shim] 已自动开启 CPU 软解兜底（cpu.allowDecoding=true）")
+        return 0
+    # mediasrv may still be starting: start it and retry for a few seconds
+    if not os.environ.get("FNV_MOCK_FILE"):
+        try:
+            sh("systemctl start mediasrv.service", timeout=30)
+        except Exception:
+            pass
+        for _ in range(12):
+            if os.path.exists(MEDIASRV_SOCKET):
+                ok, msg = _mediasrv_cpu_setting(True)
+                if ok and _cpu_decode_state()["allow_decoding"]:
+                    print("[fn-nvidia-shim] 已自动开启 CPU 软解兜底（cpu.allowDecoding=true）")
+                    return 0
+            time.sleep(0.5)
+    if _write_cpu_allow_conf(True):
+        print("[fn-nvidia-shim] 已写入配置 cpu.allowDecoding=true（%s）" % MEDIASRV_CONF)
+        return 0
+    print("[fn-nvidia-shim] WARN: 开启 CPU 软解兜底失败：%s" % (msg or "mediasrv 未响应"))
+    return 1
+
+
 if __name__ == "__main__":
+    if "--ensure-cpu-decode" in sys.argv[1:]:
+        sys.exit(cli_ensure_cpu_decode())
     main()

@@ -30,6 +30,7 @@ abort ... errno -12, msg 'Cannot allocate memory'
 - **驱动管理**：检测驱动是否为正确的 580 系列，可安装/修复（P620 等 Pascal 卡请勿切 610）
 - **自带驱动版**：内置 NVIDIA 580.142 安装器，不依赖应用中心驱动应用、可离线安装，重装系统后只装这一个包即可
 - **起播加速**：启用 CUDA 内核缓存并自动预热，点击视频后约 1 秒就开始 GPU 硬解（原来要等 6–15 秒）
+- **CPU 软解兜底**：安装后自动开启（`cpu.allowDecoding=true`），H.264 10-bit（Hi10P）这类 NVDEC 不支持的片源自动改走「CPU 软解 + GPU 缩放/编码」，不再报错放不了；面板可随时开关
 
 ## 实测（Quadro P620 / 驱动 580.142 / 4K HEVC 10bit + PGS 字幕）
 
@@ -38,19 +39,21 @@ abort ... errno -12, msg 'Cannot allocate memory'
 - 抽帧逐像素对比：PGS 中文字幕正确烧入画面
 - 还原/卸载后回到原始行为，mediasrv 正常运行；标准版、自带驱动版均已实机验证
 - 起播速度（v2.2.2）：4K HEVC 10bit HDR + PGS 字幕点击到可播放由 ~16.5 秒降到 ~1.6 秒（getPlayLink 15.5 秒 → 1.0 秒）；1080p 由 ~6.4 秒降到 ~1.4 秒
+- 起播速度（v2.2.2）：4K HEVC 10bit HDR + PGS 字幕点击到可播放由 ~16.5 秒降到 ~1.6 秒（getPlayLink 15.5 秒 → 1.0 秒）；1080p 由 ~6.4 秒降到 ~1.4 秒
+- CPU 软解兜底（v2.2.3）：H.264 High 10 720×480 片源（P620 NVDEC 不支持）原本 `getPlayLink` 失败 `errno 68157456`，开启后 0.7–0.9 秒起片、正常出 `h264 Main 720×480`，pmon 显示 NVENC 活跃；4K HEVC 硬解硬编不受影响
 
 ## 安装
 
 1. 下载 `.fpk`（见下方）
 2. 应用中心 → 手动安装 → 选择 fpk（无签名包会提示接受风险，确认即可）
-3. 打开「NVIDIA 硬解修复」面板 → 检测 → 按提示装驱动 → 点「启动修补」（首次会自动预热内核缓存约 15 秒，只需一次）
+3. 打开「NVIDIA 硬解修复」面板 → 检测 → 按提示装驱动 → 点「启动修补」（安装时已自动开启 CPU 软解兜底；首次修补会自动预热内核缓存约 15 秒，只需一次）
 4. 播视频验证，`nvidia-smi pmon -c 3 -s u` 看 enc/dec 列是否活跃
 
 ## 下载（GitHub Releases）
 
-- 标准版 v2.2.2：https://github.com/liangpangzhi/fn-nvidia-shim/releases/download/v2.2.2/fn-nvidia-shim-2.2.2.fpk （约 38 KB）
-- 自带驱动版 v2.2.2：https://github.com/liangpangzhi/fn-nvidia-shim/releases/download/v2.2.2/fn-nvidia-shim-with-driver-2.2.2.fpk （约 378 MB）
-- 旧版：v2.1.0 / v2.2.0 / v2.2.1（见 Releases 页面）
+- 标准版 v2.2.3：https://github.com/liangpangzhi/fn-nvidia-shim/releases/download/v2.2.3/fn-nvidia-shim-2.2.3.fpk （约 41 KB）
+- 自带驱动版 v2.2.3：https://github.com/liangpangzhi/fn-nvidia-shim/releases/download/v2.2.3/fn-nvidia-shim-with-driver-2.2.3.fpk （约 378 MB）
+- 旧版：v2.1.0 / v2.2.0 / v2.2.1 / v2.2.2（见 Releases 页面）
 
 源码与说明：https://github.com/liangpangzhi/fn-nvidia-shim
 

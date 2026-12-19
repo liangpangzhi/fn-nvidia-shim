@@ -98,6 +98,8 @@ def make_root(base, with_payload=True, driver_installed=True, driver_ok=True):
           "[12-18 08:00:00.000] [info] version 0.8.46\n"
           "[12-18 08:00:01.000] [info] gpu enable: true\n")
     write(os.path.join(base, "usr", "trim", "lib", "mediasrv", "ffmpeg"), "#!/bin/sh\n")
+    write(os.path.join(base, "usr", "trim", "etc", "mediasrv.conf"),
+          '{"cpu":{"allowDecoding":false},"cache":"/vol1/mediasrv.transcode"}\n')
     if with_payload:
         write(os.path.join(base, "usr", "local", "lib", "fnnv", "payload", "fnnv_shim.so"), "ELF-FAKE-PAYLOAD")
     if driver_installed:
@@ -115,10 +117,13 @@ def mock_file(base, rules):
 def test_normal_flow(root):
     # --- initial: gpu ok, driver installed, shim not applied -> needs_repair
     root = make_root(root)
+    cpu_conf_true = '{"cpu":{"allowDecoding":true},"cache":"/vol1/mediasrv.transcode"}\n'
     mock = mock_file(root, [
         {"match": "nvidia-smi --query-gpu", "out": "Quadro P620, 580.142, 2048 MiB, 0 MiB, 0 %\n"},
         {"match": "CUDA_CACHE_MAXSIZE", "rc": 0, "out": "prewarm ok\n",
          "touch": ["root/.nv/ComputeCache/8/a/k1", "root/.nv/ComputeCache/8/b/k2"]},
+        {"match": "mediasrv cpuSetting allowDecoding=true", "rc": 0, "out": '{"result":"succ","reqid":"N/A"}',
+         "write": {"usr/trim/etc/mediasrv.conf": cpu_conf_true}},
     ] + SYS_SYSTEMCTL)
     log = os.path.join(root, "cmds.log")
     srv = start_server(root, mock, log)
@@ -161,6 +166,9 @@ def test_normal_flow(root):
         assert s["shim"]["cuda_cache"]["warm"] is True, s["shim"]["cuda_cache"]
         assert s["verdict"]["can_apply"] is False and s["verdict"]["can_restore"] is True
         assert s["verdict"]["can_prewarm"] is False
+        # apply must auto-enable the CPU software-decode fallback
+        assert s["cpu"]["allow_decoding"] is True, s["cpu"]
+        assert s["verdict"]["can_cpu_disable"] is True and s["verdict"]["can_cpu_enable"] is False
 
         # restore
         code, body = http("/api/repair/restore", "POST", {"X-FNNV": "1"})
@@ -331,6 +339,74 @@ def test_prewarm_action_and_legacy_dropin(root):
         stop_server(srv)
 
 
+def test_cpu_toggle_and_cli(root):
+    root = make_root(root)
+    conf_true = '{"cpu":{"allowDecoding":true},"cache":"/vol1/mediasrv.transcode"}\n'
+    conf_false = '{"cpu":{"allowDecoding":false},"cache":"/vol1/mediasrv.transcode"}\n'
+    mock = mock_file(root, [
+        {"match": "nvidia-smi --query-gpu", "out": "Quadro P620, 580.142, 2048 MiB, 0 MiB, 0 %\n"},
+        {"match": "mediasrv cpuSetting allowDecoding=true", "rc": 0, "out": '{"result":"succ"}',
+         "write": {"usr/trim/etc/mediasrv.conf": conf_true}},
+        {"match": "mediasrv cpuSetting allowDecoding=false", "rc": 0, "out": '{"result":"succ"}',
+         "write": {"usr/trim/etc/mediasrv.conf": conf_false}},
+    ] + SYS_SYSTEMCTL)
+    log = os.path.join(root, "cmds.log")
+    srv = start_server(root, mock, log)
+    try:
+        code, html = http("/")
+        assert code == 200 and "chipCpu" in html and "/api/cpu/enable" in html
+        s = status()
+        assert s["cpu"]["allow_decoding"] is False, s["cpu"]
+        assert s["verdict"]["can_cpu_enable"] is True and s["verdict"]["can_cpu_disable"] is False
+        assert s["verdict"]["code"] == "needs_repair"
+        code, body = http("/api/cpu/enable", "POST", {"X-FNNV": "1"})
+        assert code == 200, body
+        t = wait_task(json.loads(body)["task_id"])
+        assert t["status"] == "success", t
+        s = status()
+        assert s["cpu"]["allow_decoding"] is True, s["cpu"]
+        assert s["verdict"]["can_cpu_disable"] is True and s["verdict"]["can_cpu_enable"] is False
+        code, body = http("/api/cpu/disable", "POST", {"X-FNNV": "1"})
+        t = wait_task(json.loads(body)["task_id"])
+        assert t["status"] == "success", t
+        s = status()
+        assert s["cpu"]["allow_decoding"] is False, s["cpu"]
+        print("PASS CPU decode fallback toggle (enable/disable)")
+    finally:
+        stop_server(srv)
+
+    # CLI used by install_callback: fresh root with allowDecoding=false -> true
+    root2 = make_root(root + "_cli")
+    mock2 = mock_file(root2, [
+        {"match": "mediasrv cpuSetting allowDecoding=true", "rc": 0, "out": '{"result":"succ"}',
+         "write": {"usr/trim/etc/mediasrv.conf": conf_true}},
+    ] + SYS_SYSTEMCTL)
+    env = dict(os.environ, FNV_ROOT=root2, FNV_MOCK_FILE=mock2, PYTHONIOENCODING="utf-8")
+    p = subprocess.run([sys.executable, APP, "--ensure-cpu-decode"], env=env,
+                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30)
+    out = p.stdout.decode("utf-8", "replace")
+    assert p.returncode == 0 and "已自动开启" in out, (p.returncode, out)
+    assert json.loads(open(os.path.join(root2, "usr", "trim", "etc", "mediasrv.conf"),
+                           encoding="utf-8").read())["cpu"]["allowDecoding"] is True
+    # idempotent second run
+    p = subprocess.run([sys.executable, APP, "--ensure-cpu-decode"], env=env,
+                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30)
+    out = p.stdout.decode("utf-8", "replace")
+    assert p.returncode == 0 and "已开启" in out, (p.returncode, out)
+
+    # CLI fallback: mediasrv API unreachable -> config written directly
+    root3 = make_root(root + "_cli2")
+    mock3 = mock_file(root3, [] + SYS_SYSTEMCTL)
+    env3 = dict(os.environ, FNV_ROOT=root3, FNV_MOCK_FILE=mock3, PYTHONIOENCODING="utf-8")
+    p = subprocess.run([sys.executable, APP, "--ensure-cpu-decode"], env=env3,
+                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30)
+    out = p.stdout.decode("utf-8", "replace")
+    assert p.returncode == 0 and "已写入配置" in out, (p.returncode, out)
+    assert json.loads(open(os.path.join(root3, "usr", "trim", "etc", "mediasrv.conf"),
+                           encoding="utf-8").read())["cpu"]["allowDecoding"] is True
+    print("PASS CLI --ensure-cpu-decode (auto-enable on install + idempotent + conf fallback)")
+
+
 def main():
     base = os.path.join(ROOT_DIR, "scratch", "mockroot")
     try:
@@ -340,6 +416,7 @@ def main():
         test_driver_broken_repair(os.path.join(base, "d"))
         test_bundled_driver_offline(os.path.join(base, "e"))
         test_prewarm_action_and_legacy_dropin(os.path.join(base, "f"))
+        test_cpu_toggle_and_cli(os.path.join(base, "g"))
         print("ALL MOCK TESTS PASSED")
     finally:
         if os.path.exists(base):

@@ -8,15 +8,17 @@
 
 | 版本 | 文件 | 大小 | md5 | 说明 |
 |---|---|---|---|---|
+| v2.2.3 | `fn-nvidia-shim-2.2.3.fpk` | 41,628 B | `f63f13920c6b7b5faba3a6048231ba0b` | 标准版：新增 **CPU 软解兜底**（安装后自动开启 `allowDecoding`，面板可开关），修复 H.264 10-bit 等 NVDEC 不支持片源播放失败 |
+| v2.2.3 | `fn-nvidia-shim-with-driver-2.2.3.fpk` | 396,607,728 B（约 378 MB） | `6b372925ed5a87fc8c07336b338a6e6e` | **自带驱动版**：内置 NVIDIA 580.142 安装器，可离线安装驱动；功能同标准版 v2.2.3 |
 | v2.2.2 | `fn-nvidia-shim-2.2.2.fpk` | 38,502 B | `676faf5f110a58e9629e12f7dac23c69` | 标准版：起播加速（CUDA 内核缓存 + 自动预热，点击播放约 1 秒起硬解）+ 2.2.1 字幕/软解链修复 |
 | v2.2.2 | `fn-nvidia-shim-with-driver-2.2.2.fpk` | 396,604,827 B（约 378 MB） | `993aa0adc9e0235d332aacffcf286174` | **自带驱动版**：内置 NVIDIA 580.142 安装器，可离线安装驱动；功能同标准版 v2.2.2 |
 | v2.2.1 | `fn-nvidia-shim-2.2.1.fpk` | 36,405 B | `a678784b761ad0fd5c144468d6ece762` | 修复 8-bit 源字幕烧录格式不匹配、软件解码帧链 `hwupload` 改写两处缺陷 |
 | v2.2.0 | `fn-nvidia-shim-with-driver-2.2.0.fpk` | 396,601,720 B（约 378 MB） | `acef635df43526b0c03175eb7b236572` | 首个**自带驱动版**（旧 shim） |
 | v2.1.0 | `fn-nvidia-shim-2.1.0.fpk` | 34,972 B | `a8d99e016681934d8af696cbe1550876` | 首个带图形面板的标准版 |
 
-两个包 appname 都是 `fn-nvidia-shim`，互斥，装哪个就以哪个运行（切换需先卸载旧版）。源码当前版本为 **2.2.2**，按下方「重新编译」可自行打标准版或自带驱动版。
+两个包 appname 都是 `fn-nvidia-shim`，互斥，装哪个就以哪个运行（切换需先卸载旧版）。源码当前版本为 **2.2.3**，按下方「重新编译」可自行打标准版或自带驱动版。
 
-> 从旧版升级：应用中心里直接再装 2.2.2（或卸载后重装）。旧版（≤2.2.1）的启动配置缺少快速启动环境变量，面板会提示「检测到旧版启动配置」，再点一次「启动修补」即可写入新配置并自动预热内核缓存（一次性约 15 秒）。
+> 从旧版升级：应用中心提示「已安装」时先卸载再装 2.2.3。旧版（≤2.2.2）的启动配置/CPU 软解开关在重装后会自动补齐：安装钩子自动开启 `cpu.allowDecoding=true`；若面板仍提示「检测到旧版启动配置」，再点一次「启动修补」即可写入新配置并自动预热内核缓存（一次性约 15 秒）。
 
 ## 解决什么问题
 
@@ -45,7 +47,7 @@ mediasrv 的 NVIDIA 转码滤镜链模板基于 Vulkan（`scale_vulkan=...:tonem
 ```
 
 > 无签名本地包，安装时应用中心会提示 `Accepting package signature risk`，确认即可。
-> 安装只部署界面并启动面板（`cmd/main`，应用中心状态为 running），**不会自动改动 mediasrv**。
+> 安装会部署界面、启动面板（`cmd/main`，应用中心状态为 running），并**自动开启 mediasrv 的 CPU 软解兜底**（`cpu.allowDecoding=true`，仅此一项配置，其余不改动；面板里可随时关闭）。**不会自动应用修复层**，仍需手动点「启动修补」。
 
 打开界面：
 
@@ -59,7 +61,7 @@ mediasrv 的 NVIDIA 转码滤镜链模板基于 Vulkan（`scale_vulkan=...:tonem
 2. 按结论横幅操作：
    - **检测完成：需要修补** → 点「启动修补」；
    - **请先安装/修复显卡驱动** → 点「安装正确显卡驱动（Nvidia-Driver-580）」（自带驱动版则为「安装显卡驱动（包内自带 580.142，离线）」）或「修复并切换到 580 驱动」；
-   - **修复层已生效，无需修补** → 已是硬解链路（若提示内核缓存未预热，点「预热加速」约 15 秒，仅一次）；
+   - **修复层已生效，无需修补** → 已是硬解链路（若提示内核缓存未预热，点「预热加速」约 15 秒，仅一次；若提示 CPU 软解兜底未开启，点「允许 CPU 解码」）；
 3. 需要恢复系统默认行为：点「停止修补并还原」；卸载应用则完整清理。
 
 ### 检测逻辑（简要）
@@ -68,6 +70,7 @@ mediasrv 的 NVIDIA 转码滤镜链模板基于 Vulkan（`scale_vulkan=...:tonem
 - **驱动**：要求 580 系列（`Nvidia-Driver-580`）。未安装 / 版本不匹配（如 610）/ 已装但不可用 → 分别给出安装或修复动作
 - **mediasrv**：unit 是否存在、active、PID、版本（`/usr/trim/logs/mediasrv.log`）
 - **修复层**：payload 是否存在、`.so` 是否部署、drop-in 是否有效（含快速启动环境变量 `HOME=/root`、`CUDA_CACHE_PATH`）、GPU 内核缓存是否已预热、mediasrv 进程 `/proc/<pid>/maps` 是否已加载 `fnnv_shim.so`
+- **CPU 软解兜底**：读取 `/usr/trim/etc/mediasrv.conf` 的 `cpu.allowDecoding`（安装钩子自动置 `true`，面板可切换 `POST /api/cpu/enable|disable`，优先走 mediasrv 自身 `media.cpuSetting` 接口，服务未启动时才兜底直写配置）
 - **日志**：本次启动以来的 `errno -12` / `abort` / transfer 等错误
 - **结论优先级**：环境不支持 → 无 NVIDIA 显卡 → 驱动未就绪 → 需要修补 → 修复层不完整 → 已生效
 
@@ -80,6 +83,8 @@ mediasrv 的 NVIDIA 转码滤镜链模板基于 Vulkan（`scale_vulkan=...:tonem
 | POST | `/api/repair/apply` | 手动启动修补（需请求头 `X-FNNV: 1`） |
 | POST | `/api/repair/restore` | 停止修补并还原 |
 | POST | `/api/prewarm` | 预热 GPU 内核缓存（仅一次，约 15 秒；已预热时 0.5 秒返回） |
+| POST | `/api/cpu/enable` | 开启 CPU 软解兜底（`cpu.allowDecoding=true`） |
+| POST | `/api/cpu/disable` | 关闭 CPU 软解兜底 |
 | POST | `/api/driver/install` | 安装显卡驱动（有内置驱动优先离线安装，否则装 `Nvidia-Driver-580`） |
 | POST | `/api/driver/repair` | 用 `nvidia-runtime-switch 580` 修复驱动并恢复服务 |
 | GET | `/api/task?id=<id>` | 查询任务状态与实时日志 |
@@ -139,10 +144,29 @@ mediasrv 的 NVIDIA 转码滤镜链模板基于 Vulkan（`scale_vulkan=...:tonem
 - 旧版 drop-in 被识别为 `incomplete` 并提示「检测到旧版启动配置」，点一次「启动修补」即修复（3.5 s）
 - 重启/开机后缓存仍有效（位于 `/root/.nv/ComputeCache`，约 6.9 MB），无需重复预热
 
+### CPU 软解兜底实测（v2.2.3，Quadro P620）
+
+**问题**：播放《虚界之魔兽》S01E01（H.264 High 10 / yuv420p10le / 720×480，Hi10P）时 `getPlayLink` 返回 `fail, errno 68157456`。日志：`CUDA decode capability unsupported: codec=h264 pixel_format=yuv420p10le bit_depth=10` → `using software decoder` → `[error] init_video_stream_map error, errcode 68157456`。
+
+**原因**：P620 的 NVDEC 不支持 H.264 10-bit 硬解；mediasrv 准备回退 CPU 软解，但 `mediasrv.conf` 默认 `cpu.allowDecoding=false` 禁止软解，于是在启动 ffmpeg 之前就失败（与 shim 无关）。
+
+**修复**：安装/升级钩子调用 `python3 app.py --ensure-cpu-decode` 自动置 `allowDecoding=true`；「启动修补」也会顺带确保开启；面板新增「CPU 解码（软解兜底）」行/状态块与「允许 CPU 解码 / 关闭 CPU 软解」按钮。
+
+| 验证项 | 结果 |
+|---|---|
+| 先把 `allowDecoding` 置 `false` → 卸载 → 全新安装 2.2.3 | 安装完成即变为 `true`（自动开启） |
+| 面板 `POST /api/cpu/disable` → 播放该片 | 失败 `errno 68157456`（证明开关生效、根因确认） |
+| 面板 `POST /api/cpu/enable` → 播放该片 | `getPlayLink succ`（732–910 ms），分片 200（721,732 B），输出 `h264 Main 720×480 yuv420p`，`pmon` enc 14–19%（CPU 软解 Hi10P → shim 改写 `hwupload_cuda` → GPU 缩放/NVENC） |
+| 回归：4K HEVC HDR + PGS → 720p | 仍硬解硬编（dec 38 / enc 9），`getPlayLink` 1.2 s，输出 `hevc Main 10 1280×720` |
+
+- `allowDecoding=true` 只在硬解不可用时才触发 CPU 软解，能硬解的片源（HEVC 10-bit / H.264 8-bit 等）不受影响
+- 关闭方式：面板点「关闭 CPU 软解」，或 `POST {"req":"media.cpuSetting","allowDecoding":false}` 到 `/var/run/mediasrv.socket`
+
 ## 重装 NAS 后
 
-1. 安装 `fn-nvidia-shim-with-driver-2.2.2.fpk`（或标准版 + 应用中心 `Nvidia-Driver-580`）
+1. 安装 `fn-nvidia-shim-with-driver-2.2.3.fpk`（或标准版 + 应用中心 `Nvidia-Driver-580`）；装完自动开启 CPU 软解兜底（无需手动操作）
 2. 打开面板 → 驱动缺失点「安装显卡驱动（包内自带 580.142）」→ 驱动 OK 后点「启动修补」（会自动预热内核缓存，约 15 秒，只需一次）
+3. 之后 H.264 10-bit 等 NVDEC 不支持的片源也能正常播放（CPU 软解 + GPU 编码）
 
 > **P620 等 Pascal 卡只能用 580.xx**，不要切换到 610 驱动。
 
@@ -171,16 +195,16 @@ systemctl daemon-reload && systemctl restart mediasrv
 ```
 fnnv_shim.c                     修复层 shim 源码（LD_PRELOAD）
 fpk/                            fpk 工程目录
-  manifest                      appname=fn-nvidia-shim, version=2.2.2, 桌面/端口字段
+  manifest                      appname=fn-nvidia-shim, version=2.2.3, 桌面/端口字段
   app/bin/fnnv_shim.so          编译产物 payload（30720 B, md5 4c543cef...）
-  app/server/app.py             后端：检测 + 任务 + 修补/还原/预热/驱动（TCP 18080 + app.sock）
+  app/server/app.py             后端：检测 + 任务 + 修补/还原/预热/CPU软解/驱动（TCP 18080 + app.sock）
   app/www/index.html            前端单页界面（兼容 /app/fn-nvidia-shim 前缀）
   app/ui/config + images/       桌面图标与统一网关入口
   cmd/                          install / upgrade / uninstall / main 钩子（标准 fnOS 生命周期）
   config/, wizard/, ICON*.PNG   权限、安装向导、图标
 tools/pack_fpk.py               本地打包（等价 fnpack build --nosign，流式，支持 --driver / --override）
 tools/build_shim.sh             编译 shim（原生 gcc 或 USE_DOCKER=1）
-tools/test_ui_mock.py           后端 mock 测试（6 个场景，无 NAS 可跑）
+tools/test_ui_mock.py           后端 mock 测试（7 组 9 项，无 NAS 可跑）
 up.py                           SSH 上传并执行命令的部署小工具（连接信息走环境变量）
 ```
 
@@ -190,12 +214,12 @@ up.py                           SSH 上传并执行命令的部署小工具（�
 # 1) 修复层 shim（产物写入 fpk/app/bin/fnnv_shim.so）
 ./tools/build_shim.sh              # 或 USE_DOCKER=1 ./tools/build_shim.sh
 
-# 2) 标准版 fpk（版本取 fpk/manifest，当前 2.2.2）
+# 2) 标准版 fpk（版本取 fpk/manifest，当前 2.2.3）
 python tools/pack_fpk.py --out fn-nvidia-shim.fpk
 
 # 3) 自带驱动版（在 NAS 或任何有 580.142.run 的 Linux 环境）
 python3 tools/pack_fpk.py --driver /vol1/@appcenter/Nvidia-Driver-580/NVIDIA-Linux-x86_64-580.142.run \
-  --override version=2.2.2 \
+  --override version=2.2.3 \
   --override 'display_name=NVIDIA 硬解修复（自带驱动）' \
   --override 'desc=带图形界面并内置 NVIDIA 580.142 驱动的飞牛影音硬解修复...' \
   --out fn-nvidia-shim-with-driver.fpk
@@ -213,6 +237,10 @@ MIT，见 [LICENSE](LICENSE)。
 
 ## 更新记录
 
+- **2.2.3（2026-12-19）** CPU 软解兜底（修复 H.264 10-bit / Hi10P 等 NVDEC 不支持片源播放失败）：
+  1. 安装/升级钩子自动开启 mediasrv `cpu.allowDecoding=true`（重装后即生效）；执行 `python3 app.py --ensure-cpu-decode`，优先调用 mediasrv 的 `media.cpuSetting`，服务未就绪时兜底直写 `mediasrv.conf`。
+  2. 「启动修补」完成后自动确保该开关为开；面板新增「CPU 解码（软解兜底）」状态、状态块与「允许 CPU 解码 / 关闭 CPU 软解」按钮（`POST /api/cpu/enable|disable`）。
+  3. 根因：P620 NVDEC 不能解 H.264 High 10，mediasrv 回退 CPU 软解时被默认 `allowDecoding=false` 拒绝，在启动 ffmpeg 之前就报 `init_video_stream_map error, errcode 68157456`；开启后 CPU 软解 → shim `hwupload_cuda` → GPU 缩放/NVENC 正常出片。
 - **2.2.2（2026-12-19）** 起播加速（点击播放约 1 秒开始硬解，原 6–15 秒）：
   1. drop-in 增加 `HOME=/root`、`CUDA_CACHE_PATH=/root/.nv/ComputeCache`、`CUDA_CACHE_MAXSIZE=1073741824`，让 CUDA 驱动复用磁盘上的 JIT 内核缓存，不再每次播放都在 CPU 上重新编译 `scale_cuda` / `tonemap_cuda` 的 PTX。
   2. 「启动修补」成功后自动预热内核缓存（一次性约 15 秒），重装 NAS 后第一次播放同样是秒开；面板新增「GPU 内核缓存」状态与「预热加速」按钮（`POST /api/prewarm`）。
@@ -220,4 +248,4 @@ MIT，见 [LICENSE](LICENSE)。
 - **2.2.1（2026-12-19）** 修复 shim 两处滤镜链改写缺陷：
   1. 软件帧输入链（`format=p010le,hwupload@vulkan_upload,scale_vulkan=...`，出现在 NVDEC 无法解码、需软件解码的片源，如 H.264 High 10）：此前 SWO 模式把 `hwupload@vulkan_upload` 一律替换为 `null`，导致 `scale_cuda` 收到软件帧、图配置报 `-38 ENOSYS`；现对非字幕链改为 `hwupload_cuda`，字幕链仍为 `null`。
   2. SWO 字幕合成链结尾此前硬编码 `format=p010le`：8-bit SDR 片源烧录 DVD/PGS 字幕时输出 10-bit 帧与编码器（nv12/8-bit）不匹配，`avcodec_open2` 失败 `-38`；现按原链目标格式输出（`nv12` / `p010le` 跟随 `scale_vulkan format=...`）。
-- 已知限制（mediasrv 自身，与 shim 无关）：H.264 High 10（10-bit H.264）片源在 GPU 转码链路下 `init_video_stream_map error, errcode 68157456`（无 shim 同样报错），需等待飞牛修复或使用直连/软解。
+- 已知限制：H.264 High 10（10-bit H.264）无法由 P620 NVDEC 硬解，v2.2.3 起通过「CPU 软解兜底」自动改走 CPU 软解 + GPU 编码（该开关需保持开启）；若手动关闭则仍会 `init_video_stream_map error, errcode 68157456`。WMV1 等 mediasrv 本身不支持的编码仍无法转码。
