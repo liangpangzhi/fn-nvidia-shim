@@ -1,0 +1,60 @@
+# 【第三方应用】让飞牛影音真正用上 NVIDIA 硬解硬编（带图形面板，可一键修补/还原，自带 580 驱动版）
+
+> 非官方第三方应用，GitHub 开源：https://github.com/liangpangzhi/fn-nvidia-shim
+
+## 起因
+
+在 NVIDIA 显卡（实测 Quadro P620）的飞牛 NAS 上播 4K HEVC 10bit 视频时，网页版飞牛影音转码失败，GPU 利用率几乎为 0，mediasrv 日志报：
+
+```
+NVIDIA filter input: CUDA -> Vulkan device transfer, 3840x2160 p010le
+abort ... errno -12, msg 'Cannot allocate memory'
+```
+
+原因是 mediasrv 的 NVIDIA 转码滤镜链走的是 Vulkan，却只创建了 CUDA 设备，FFmpeg 跨 API 转帧失败。单纯换驱动解决不了。
+
+## 做了什么
+
+用一个 `LD_PRELOAD` 修复层（`fnnv_shim.so`）注入 mediasrv，在运行期：
+
+- 把 Vulkan 滤镜链改写为**纯 CUDA**：`scale_cuda` + `tonemap_cuda`（B2390 / peak 100），解码/转码/编码全程走 GPU；
+- 帧上下文从 Vulkan 替换为 CUDA；
+- PGS 位图字幕：GPU 解码+色调映射 → 下载到 CPU 软件 overlay 叠字幕 → 回传 GPU（`p010le`）编码，字幕正常烧录；
+- 普通视频不带字幕时保持原有 GPU 10bit 路径，无额外开销。
+
+## 应用功能
+
+- **图形面板**（桌面图标 / 应用中心「打开」/ `http://NAS-IP:18080`）
+- **先检测再修补**：检测显卡、驱动版本、mediasrv、修复层、最近报错；确认需要修补后**手动点「启动修补」**，安装后不会私自改系统
+- **一键还原**：「停止修补并还原」恢复默认链路；卸载完整清理
+- **驱动管理**：检测驱动是否为正确的 580 系列，可安装/修复（P620 等 Pascal 卡请勿切 610）
+- **自带驱动版**：内置 NVIDIA 580.142 安装器，不依赖应用中心驱动应用、可离线安装，重装系统后只装这一个包即可
+
+## 实测（Quadro P620 / 驱动 580.142 / 4K HEVC 10bit + PGS 字幕）
+
+- 修补后 `getPlayLink` 返回成功，分片 2.25 MB，`hevc, 3840x2160, yuv420p10le`
+- `nvidia-smi pmon`：mediasrv 的 enc 峰值 99% / dec 62%，确认硬解硬编在跑
+- 抽帧逐像素对比：PGS 中文字幕正确烧入画面
+- 还原/卸载后回到原始行为，mediasrv 正常运行；标准版、自带驱动版均已实机验证
+
+## 安装
+
+1. 下载 `.fpk`（见下方）
+2. 应用中心 → 手动安装 → 选择 fpk（无签名包会提示接受风险，确认即可）
+3. 打开「NVIDIA 硬解修复」面板 → 检测 → 按提示装驱动 → 点「启动修补」
+4. 播视频验证，`nvidia-smi pmon -c 3 -s u` 看 enc/dec 列是否活跃
+
+## 下载（GitHub Releases）
+
+- 标准版 v2.1.0：https://github.com/liangpangzhi/fn-nvidia-shim/releases/download/v2.1.0/fn-nvidia-shim-2.1.0.fpk （34 KB）
+- 自带驱动版 v2.2.0：https://github.com/liangpangzhi/fn-nvidia-shim/releases/download/v2.2.0/fn-nvidia-shim-with-driver-2.2.0.fpk （约 378 MB）
+
+源码与说明：https://github.com/liangpangzhi/fn-nvidia-shim
+
+## 注意事项
+
+- 仅支持 `x86_64` + NVIDIA 显卡的 fnOS（依赖系统自带 `python3`）
+- 依赖当前版本 mediasrv / FFmpeg 8.1 内部结构（运行期 ABI 探测），系统大版本升级后若失效，卸载即恢复
+- 面板端口 18080 无登录认证，请只在可信局域网使用
+- 两个版本 appname 相同，互斥，切换前先卸载旧版
+- 本项目与飞牛官方无关，按 MIT 协议开源，欢迎测试反馈

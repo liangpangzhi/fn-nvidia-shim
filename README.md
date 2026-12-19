@@ -188,3 +188,10 @@ python tools/test_ui_mock.py
 ## 许可
 
 MIT，见 [LICENSE](LICENSE)。
+
+## 更新记录
+
+- **2.2.1（2026-12-19）** 修复 shim 两处滤镜链改写缺陷：
+  1. 软件帧输入链（`format=p010le,hwupload@vulkan_upload,scale_vulkan=...`，出现在 NVDEC 无法解码、需软件解码的片源，如 H.264 High 10）：此前 SWO 模式把 `hwupload@vulkan_upload` 一律替换为 `null`，导致 `scale_cuda` 收到软件帧、图配置报 `-38 ENOSYS`；现对非字幕链改为 `hwupload_cuda`，字幕链仍为 `null`。
+  2. SWO 字幕合成链结尾此前硬编码 `format=p010le`：8-bit SDR 片源烧录 DVD/PGS 字幕时输出 10-bit 帧与编码器（nv12/8-bit）不匹配，`avcodec_open2` 失败 `-38`；现按原链目标格式输出（`nv12` / `p010le` 跟随 `scale_vulkan format=...`）。
+- 已知限制（mediasrv 自身，与 shim 无关）：H.264 High 10（10-bit H.264）片源在 GPU 转码链路下 `init_video_stream_map error, errcode 68157456`（无 shim 同样报错），需等待飞牛修复或使用直连/软解。

@@ -71,16 +71,22 @@ def main():
     try:
         payload = base64.b64encode(open(local, "rb").read()).decode()
         chunk = 180000  # keep each remote command well below ARG_MAX
+        b64_remote = remote + ".b64"
         first = True
         for i in range(0, len(payload), chunk):
             part = payload[i:i + chunk]
             op = ">" if first else ">>"
-            cmd = "printf '%%s' %s %s %s" % (shlex.quote(part), op, shlex.quote(remote))
+            cmd = "printf '%%s' %s %s %s" % (shlex.quote(part), op, shlex.quote(b64_remote))
             res = run(cmd, timeout=60)
             if "[ERR]" in res and "No such" not in res and "print" not in res:
                 print("UPLOAD FAILED:\n" + res)
                 sys.exit(1)
             first = False
+        res = run("base64 -d %s > %s && rm -f %s" % (
+            shlex.quote(b64_remote), shlex.quote(remote), shlex.quote(b64_remote)), timeout=120)
+        if "[ERR]" in res:
+            print("DECODE FAILED:\n" + res)
+            sys.exit(1)
         print("[uploaded] %s (%d bytes)" % (remote, os.path.getsize(local)))
         if command == "-":
             return

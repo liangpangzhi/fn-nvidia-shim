@@ -33,7 +33,7 @@ import socket
 import socketserver
 
 APP_NAME = "fn-nvidia-shim"
-APP_VERSION = "2.2.0"
+APP_VERSION = "2.2.1"
 UI_DIR = os.path.dirname(os.path.abspath(__file__))
 
 ROOT = os.environ.get("FNV_ROOT", "").rstrip("/\\")

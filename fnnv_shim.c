@@ -732,12 +732,13 @@ static char *rewrite_chain(const char *in)
             labels[lablen] = 0;
 
             if (swo && wm) {
-                /* CPU blend, then lift back to p010le so the CUDA frame
-                 * handed to NVENC has the same 10 bit layout the pure GPU
-                 * chain produces (mediasrv encodes HEVC Main10). */
+                /* CPU blend, then lift back to the *original* output format
+                 * (p010le for 10-bit sources, nv12 for 8-bit ones) so the
+                 * CUDA frames handed to NVENC match the encoder profile
+                 * mediasrv configured (10-bit vs 8-bit). */
                 snprintf(rep, sizeof(rep),
-                         "%soverlay=x=%d:y=%d,format=p010le[ov]",
-                         labels, wm_x, wm_y);
+                         "%soverlay=x=%d:y=%d,format=%s[ov]",
+                         labels, wm_x, wm_y, outfmt);
             } else if (wm && sp.has_tonemap) {
                 snprintf(rep, sizeof(rep),
                          "%soverlay_cuda=x=%d:y=%d:eof_action=%s:repeatlast=%d"
@@ -764,12 +765,17 @@ static char *rewrite_chain(const char *in)
             drop = 1;                       /* the graph is CUDA already */
         } else if (strstr(seg, "hwupload@vulkan_upload")) {
             snprintf(rep, sizeof(rep), "%s", seg);
-            if (swo) {
-                /* keep the subtitle layer in software so the CPU can blend it;
-                 * the "[sub]" output label must survive, hence null instead of
-                 * dropping the segment */
+            if (wm && swo) {
+                /* subtitle layer of the watermark chain: keep it in software so
+                 * the CPU can blend it; the "[sub]" output label must survive,
+                 * hence null instead of dropping the segment */
                 replace_token(rep, sizeof(rep), "hwupload@vulkan_upload", "null");
             } else {
+                /* Plain (single-input) chains start from software decoded frames
+                 * (e.g. H.264 High 10 that NVDEC cannot decode): the frames must
+                 * be uploaded to CUDA here, otherwise scale_cuda receives a
+                 * software frame and graph config fails with -38.  Same for the
+                 * GPU-overlay variant (non-SWO). */
                 replace_token(rep, sizeof(rep), "hwupload@vulkan_upload", "hwupload_cuda");
                 if (wm) replace_token(rep, sizeof(rep), "format=rgba", "format=yuva420p");
             }
