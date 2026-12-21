@@ -8,6 +8,8 @@
 
 | 版本 | 文件 | 大小 | md5 | 说明 |
 |---|---|---|---|---|
+| v2.2.6 | `fn-nvidia-shim-2.2.6.fpk` | 42,308 B | `26aa1be3a7f0c32ad80e726d28043cea` | 标准版：修复 **HEVC 4:4:4（Rext）片源播放 40 秒超时失败**（识别 Vulkan 着色器解码流水线，不抢其帧上下文/不改写其滤镜链） |
+| v2.2.6 | `fn-nvidia-shim-with-driver-2.2.6.fpk` | 396,607,585 B（约 378 MB） | `e897a9918eda68e958ff4c9d4f4a8f31` | **自带驱动版**：内置 NVIDIA 580.142 安装器，可离线安装驱动；功能同标准版 v2.2.6 |
 | v2.2.5 | `fn-nvidia-shim-2.2.5.fpk` | 41,984 B | `254dde2a43880ee334416fe7738b404b` | 标准版：修复**软解 + 位图字幕、宽度非 32 对齐（如 720）片源右侧绿色竖条**（SWO 输出由 nv12 改为 yuv420p）；字幕烧录与硬解路径回归正常 |
 | v2.2.5 | `fn-nvidia-shim-with-driver-2.2.5.fpk` | 396,607,605 B（约 378 MB） | `218bf4e4533be619f336a1c51dc19037` | **自带驱动版**：内置 NVIDIA 580.142 安装器，可离线安装驱动；功能同标准版 v2.2.5 |
 | v2.2.4 | `fn-nvidia-shim-2.2.4.fpk` | 41,838 B | `c58919697f7e08211a5df4f685fc8c51` | 标准版：修复**软解片源 + PGS/DVD 位图字幕**烧录失败；面板自动识别旧版修复层并提示重新应用 |
@@ -20,9 +22,9 @@
 | v2.2.0 | `fn-nvidia-shim-with-driver-2.2.0.fpk` | 396,601,720 B（约 378 MB） | `acef635df43526b0c03175eb7b236572` | 首个**自带驱动版**（旧 shim） |
 | v2.1.0 | `fn-nvidia-shim-2.1.0.fpk` | 34,972 B | `a8d99e016681934d8af696cbe1550876` | 首个带图形面板的标准版 |
 
-两个包 appname 都是 `fn-nvidia-shim`，互斥，装哪个就以哪个运行（切换需先卸载旧版）。源码当前版本为 **2.2.5**，按下方「重新编译」可自行打标准版或自带驱动版。
+两个包 appname 都是 `fn-nvidia-shim`，互斥，装哪个就以哪个运行（切换需先卸载旧版）。源码当前版本为 **2.2.6**，按下方「重新编译」可自行打标准版或自带驱动版。
 
-> 从旧版升级：应用中心提示「已安装」时先卸载再装 2.2.5。旧版（≤2.2.3）的启动配置/CPU 软解开关在重装后会自动补齐：安装钩子自动开启 `cpu.allowDecoding=true`；若面板提示「已部署的修复层不是最新版本」或「检测到旧版启动配置」，再点一次「启动修补」即可更新 `.so` 并预热内核缓存（一次性约 15 秒）。
+> 从旧版升级：应用中心提示「已安装」时先卸载再装 2.2.6。旧版（≤2.2.3）的启动配置/CPU 软解开关在重装后会自动补齐：安装钩子自动开启 `cpu.allowDecoding=true`；若面板提示「已部署的修复层不是最新版本」或「检测到旧版启动配置」，再点一次「启动修补」即可更新 `.so` 并预热内核缓存（一次性约 15 秒）。
 
 ## 解决什么问题
 
@@ -200,9 +202,30 @@ mediasrv 的 NVIDIA 转码滤镜链模板基于 Vulkan（`scale_vulkan=...:tonem
 | 全新安装 2.2.5 | CPU 软解兜底自动开启；`payload md5 = active md5 = 133d6974…`，`stale=false`，结论 `patched` |
 | 后端 mock 测试 | 10 项全过 |
 
+### HEVC 4:4:4（Rext）片源播放超时修复实测（v2.2.6，Quadro P620）
+
+**问题**：《世纪末救世主传说 北斗神拳》S01E01（HEVC Rext `yuv444p10le` 976×720，AC3 双音轨）点击播放 40 秒后失败：`[main] receive_from_worker timeout 40000 ms` → `neSend error, errno=-1`，`getPlayLink` 返回 `errno 4096`。mediasrv 日志：`CUDA decode capability unsupported: codec=hevc pixel_format=yuv444p10le` → `NVIDIA HEVC Rext pipeline: Vulkan shader decode -> NVENC encode`。
+
+**原因**：P620 NVDEC 不支持 HEVC 4:4:4，mediasrv 改走自带 **Vulkan 着色器解码**流水线（FFmpeg `hevc_vulkan_shader`，解码帧在 Vulkan 帧上下文中）。shim 把 Vulkan 帧上下文一律换成 CUDA（`av_hwframe_ctx_alloc` 中 VULKAN→CUDA），着色器解码写 CUDA 帧直接卡死 → worker 40 秒超时。临时禁用 shim 测试该片可正常播放（3 秒 `getPlayLink succ`，`hevc Main 10 976×720` 分片 659,316 B），确认根因。
+
+**修复**：`fnnv_shim.c` 新增 `g_vk_shader_decode` 标记：
+1. `av_hwframe_ctx_alloc` 中通过调用者模块（`dladdr`，`libavcodec` 且设备为 Vulkan）识别着色器解码器的帧上下文，保留其 Vulkan 帧上下文不替换（另在 FFmpeg 日志出现 `requires hwaccel *vulkan*` 时也置位，作兜底信号）；
+2. 该流水线后续所有 Vulkan 帧上下文分配均保留（`av_hwframe_ctx_init` 本就不动 Vulkan 设备）；
+3. `handle_graph` / `avfilter_graph_create_filter` 见到该标记直接保留原始 Vulkan 滤镜链，不再改写成 CUDA 链（原链 `scale_vulkan=w=976:h=720:transpose=none:format=p010,hwupload=derive_device=cuda` 在该流水线里本身可用）。
+
+| 验证项 | 结果 |
+|---|---|
+| 北斗神拳 S01E01（HEVC Rext 4:4:4 10-bit 976×720） | 修复前 40s 超时 `neSend error -1`；修复后 `getPlayLink succ`（~1s），分片 200 / 659,316 B，输出 `hevc Main 10 976×720 yuv420p10le`，NVENC enc 24% 活跃 |
+| 4K HDR + PGS（sub=7） | 正常，硬解硬编，`hevc Main 10 1280×720` |
+| 4K HDR 无字幕 | 正常 |
+| Hi10P + DVD 字幕（720×480） | 正常，右侧无绿条（`nonzero_end=719`） |
+| Hi10P 无字幕 | 正常 |
+| 全新安装 2.2.6 | CPU 软解兜底自动开启；`payload md5 = active md5 = 30edf014…`，`stale=false`，`patched` |
+| 后端 mock 测试 | 10 项全过 |
+
 ## 重装 NAS 后
 
-1. 安装 `fn-nvidia-shim-with-driver-2.2.5.fpk`（或标准版 + 应用中心 `Nvidia-Driver-580`）；装完自动开启 CPU 软解兜底（无需手动操作）
+1. 安装 `fn-nvidia-shim-with-driver-2.2.6.fpk`（或标准版 + 应用中心 `Nvidia-Driver-580`）；装完自动开启 CPU 软解兜底（无需手动操作）
 2. 打开面板 → 驱动缺失点「安装显卡驱动（包内自带 580.142）」→ 驱动 OK 后点「启动修补」（会自动预热内核缓存，约 15 秒，只需一次）
 3. 之后 H.264 10-bit 等 NVDEC 不支持的片源也能正常播放（CPU 软解 + GPU 编码）
 
@@ -252,12 +275,12 @@ up.py                           SSH 上传并执行命令的部署小工具（�
 # 1) 修复层 shim（产物写入 fpk/app/bin/fnnv_shim.so）
 ./tools/build_shim.sh              # 或 USE_DOCKER=1 ./tools/build_shim.sh
 
-# 2) 标准版 fpk（版本取 fpk/manifest，当前 2.2.5）
+# 2) 标准版 fpk（版本取 fpk/manifest，当前 2.2.6）
 python tools/pack_fpk.py --out fn-nvidia-shim.fpk
 
 # 3) 自带驱动版（在 NAS 或任何有 580.142.run 的 Linux 环境）
 python3 tools/pack_fpk.py --driver /vol1/@appcenter/Nvidia-Driver-580/NVIDIA-Linux-x86_64-580.142.run \
-  --override version=2.2.5 \
+  --override version=2.2.6 \
   --override 'display_name=NVIDIA 硬解修复（自带驱动）' \
   --override 'desc=带图形界面并内置 NVIDIA 580.142 驱动的飞牛影音硬解修复...' \
   --out fn-nvidia-shim-with-driver.fpk
@@ -275,6 +298,9 @@ MIT，见 [LICENSE](LICENSE)。
 
 ## 更新记录
 
+- **2.2.6（2026-12-21）** 修复 HEVC 4:4:4（Rext）片源播放 40 秒超时失败：
+  1. `fnnv_shim.c`：通过调用者模块识别 FFmpeg Vulkan 着色器解码器（`hevc_vulkan_shader`）的帧上下文，保留 Vulkan 设备与原始 Vulkan 滤镜链，不再强换 CUDA。
+  2. 回归：北斗神拳 HEVC 4:4:4 正常出片（659 KB 分片、hevc Main 10 976×720、NVENC 活跃）；4K HDR+PGS/无字幕、Hi10P+DVD 字幕/无字幕全部正常；全新安装 2.2.6 自动开启 CPU 软解兜底。
 - **2.2.5（2026-12-19）** 修复软解 + 位图字幕片源右侧绿色竖条：
   1. `fnnv_shim.c`：SWO（CPU 叠字幕）合成输出在 `nv12` 且宽度非 32 对齐时改用 `yuv420p`，避免 NVENC/NV12 在 720 等宽度上丢失每行尾部 16 列（Y/U/V 全 0 → 绿色竖条）。
   2. 回归：Hi10P + DVD 字幕（9 个分片抽帧右侧无绿条、橙色字幕正常烧入）、文字字幕、无字幕、4K HDR + PGS / 无字幕全部通过；全新安装 2.2.5 自动开启 CPU 软解兜底。

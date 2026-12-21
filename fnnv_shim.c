@@ -277,11 +277,29 @@ typedef void (*av_vlog_t)(void *, int, const char *, va_list);
 
 static int g_fflog_n = 0;
 
+/*
+ * Set when FFmpeg announces that the video decoder will run on the Vulkan
+ * shader hwaccel (e.g. HEVC 4:4:4 "Rext": "Format vulkan requires hwaccel
+ * hevc_vulkan_shader initialisation.").  Such a pipeline is already native
+ * Vulkan end-to-end and must not be forced onto CUDA: swapping its frames
+ * context to CUDA makes the shader decoder hang (getPlayLink times out after
+ * 40 s with "neSend error, errno=-1").
+ */
+static int g_vk_shader_decode = 0;
+
+static void ff_log_scan(const char *buf)
+{
+    if (!buf) return;
+    if (strstr(buf, "requires hwaccel") && strstr(buf, "vulkan"))
+        g_vk_shader_decode = 1;
+}
+
 static void ff_log_dump(int level, const char *buf)
 {
     const char *lv = level <= 8  ? "VERBOSE" : level <= 16 ? "DEBUG" :
                      level <= 24 ? "INFO"   : level <= 32 ? "WARN"   :
                      level <= 40 ? "ERROR"  : "FATAL";
+    ff_log_scan(buf);
     shim_log("FF<%s> %s", lv, buf);
 }
 
@@ -422,7 +440,28 @@ void *av_hwframe_ctx_alloc(void *device_ctx)
 
     resolve_pixfmts();
     void *use = device_ctx;
-    if (dev_swap_enabled() && rewrite_mode() &&
+
+    /*
+     * A frames context allocated by libavcodec itself on the Vulkan device
+     * belongs to a Vulkan shader hwaccel decoder (e.g. HEVC 4:4:4 "Rext":
+     * hevc_vulkan_shader).  That pipeline is native Vulkan and must stay
+     * untouched: forcing its frames onto CUDA makes the shader decoder hang
+     * (getPlayLink 40 s timeout / "neSend error, errno=-1") and the filter
+     * chain would then reject Vulkan frames as well.
+     */
+    int caller_is_avcodec = 0;
+    {
+        Dl_info di;
+        void *ra = __builtin_return_address(0);
+        if (dladdr(ra, &di) && di.dli_fname && strstr(di.dli_fname, "libavcodec"))
+            caller_is_avcodec = 1;
+    }
+
+    if (device_ctx && g_vk_dev_data && buf_data(device_ctx) == g_vk_dev_data &&
+        (g_vk_shader_decode || caller_is_avcodec)) {
+        g_vk_shader_decode = 1;
+        shim_log("=== frames ctx alloc: Vulkan shader decode, keeping VULKAN device ===\n");
+    } else if (dev_swap_enabled() && rewrite_mode() &&
         g_cuda_dev_ref && g_vk_dev_data && device_ctx &&
         buf_data(device_ctx) == g_vk_dev_data) {
         use = g_cuda_dev_ref;
@@ -864,6 +903,13 @@ static void handle_graph(const char *tag, const char *filters, const char **use,
     resolve_pixfmts();
     if (!filters) return;
 
+    if (g_vk_shader_decode) {
+        /* decoder runs on the Vulkan shader hwaccel and its frames are
+         * Vulkan frames: the native Vulkan filter chain is the correct one */
+        shim_log("--- %s: Vulkan shader decode pipeline, keeping original graph ---\n", tag);
+        return;
+    }
+
     int vulkan = (strstr(filters, "scale_vulkan") != NULL) ||
                  (strstr(filters, "derive_device=vulkan") != NULL) ||
                  (strstr(filters, "vulkan_upload") != NULL);
@@ -974,7 +1020,8 @@ int avfilter_graph_create_filter(void *graph, const void *filter, const char *na
 
     const char *use = args;
     char *owned = NULL;
-    if (args && strstr(args, "derive_device=vulkan") && rewrite_mode()) {
+    if (args && g_vk_shader_decode == 0 &&
+        strstr(args, "derive_device=vulkan") && rewrite_mode()) {
         const char *p = strstr(args, "derive_device=vulkan");
         size_t head = (size_t)(p - args);
         size_t tail = strlen(p + strlen("derive_device=vulkan"));

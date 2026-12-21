@@ -33,6 +33,7 @@ abort ... errno -12, msg 'Cannot allocate memory'
 - **CPU 软解兜底**：安装后自动开启（`cpu.allowDecoding=true`），H.264 10-bit（Hi10P）这类 NVDEC 不支持的片源自动改走「CPU 软解 + GPU 缩放/编码」，不再报错放不了；面板可随时开关
 - **软解+位图字幕修复**（v2.2.4）：H.264 10-bit 等软解片源选 PGS/DVD 位图字幕时不再报 `errno -38`，字幕正常烧录；面板会自动识别旧版修复层并提示一键更新
 - **右侧绿色竖条修复**（v2.2.5）：软解 + 位图字幕、宽度非 32 对齐（如 720×480）的片源右侧不再出现 16px 绿色竖条（SWO 输出由 nv12 改为 yuv420p）
+- **HEVC 4:4:4 片源修复**（v2.2.6）：NVDEC 不支持的 HEVC 4:4:4（Rext）片源改走 mediasrv 自带 Vulkan 着色器解码，修复层不再抢占其 Vulkan 帧上下文，播放不再 40 秒超时 `neSend error`
 
 ## 实测（Quadro P620 / 驱动 580.142 / 4K HEVC 10bit + PGS 字幕）
 
@@ -44,6 +45,7 @@ abort ... errno -12, msg 'Cannot allocate memory'
 - CPU 软解兜底（v2.2.3）：H.264 High 10 720×480 片源（P620 NVDEC 不支持）原本 `getPlayLink` 失败 `errno 68157456`，开启后 0.7–0.9 秒起片、正常出 `h264 Main 720×480`，pmon 显示 NVENC 活跃；4K HEVC 硬解硬编不受影响
 - 软解+位图字幕（v2.2.4）：H.264 High 10 + DVD 位图字幕抽帧确认字幕正确烧入画面，4K HEVC HDR+PGS 仍硬解硬编
 - 绿色竖条修复（v2.2.5）：H.264 High 10 720×480 + DVD 位图字幕跨 9 个分片抽帧，右侧 720 列完整无绿条、橙色字幕正常烧入；4K HDR+PGS 仍硬解硬编
+- HEVC 4:4:4 修复（v2.2.6）：《北斗神拳》HEVC Rext 976×720 修复前 40 秒超时 `neSend error -1`，修复后约 1 秒起片（分片 659 KB，hevc Main 10 976×720，NVENC 活跃）；4K HDR+PGS、Hi10P+位图字幕回归正常
 
 ## 安装
 
@@ -54,9 +56,9 @@ abort ... errno -12, msg 'Cannot allocate memory'
 
 ## 下载（GitHub Releases）
 
-- 标准版 v2.2.5：https://github.com/liangpangzhi/fn-nvidia-shim/releases/download/v2.2.5/fn-nvidia-shim-2.2.5.fpk （约 41 KB）
-- 自带驱动版 v2.2.5：https://github.com/liangpangzhi/fn-nvidia-shim/releases/download/v2.2.5/fn-nvidia-shim-with-driver-2.2.5.fpk （约 378 MB）
-- 旧版：v2.1.0 / v2.2.0 / v2.2.1 / v2.2.2 / v2.2.3 / v2.2.4（见 Releases 页面）
+- 标准版 v2.2.6：https://github.com/liangpangzhi/fn-nvidia-shim/releases/download/v2.2.6/fn-nvidia-shim-2.2.6.fpk （约 41 KB）
+- 自带驱动版 v2.2.6：https://github.com/liangpangzhi/fn-nvidia-shim/releases/download/v2.2.6/fn-nvidia-shim-with-driver-2.2.6.fpk （约 378 MB）
+- 旧版：v2.1.0 / v2.2.0 / v2.2.1 / v2.2.2 / v2.2.3 / v2.2.4 / v2.2.5（见 Releases 页面）
 
 源码与说明：https://github.com/liangpangzhi/fn-nvidia-shim
 
