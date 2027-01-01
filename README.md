@@ -8,6 +8,8 @@
 
 | 版本 | 文件 | 大小 | md5 | 说明 |
 |---|---|---|---|---|
+| v2.2.7 | `fn-nvidia-shim-2.2.7.fpk` | 46,450 B | `99cf245dd8e3ff2166fc5c2a96275f16` | 标准版：修复 **驱动与 NVENC/NVDEC 全部正常、修复层已生效却始终不硬解** —— mediasrv 的 `gpu.selectedGpuSequence` 与设备实际 `sequence` 不一致，服务解析出 `selected sequence list: []` 会把 `gpu.enable` 强制改回 `false`；面板新增「GPU 选择序列」检测与一键修正，安装钩子自动校准 |
+| v2.2.7 | `fn-nvidia-shim-with-driver-2.2.7.fpk` | 396,612,515 B（约 378 MB） | `294bc233ed5e5725d2a8ecf0554d2cd7` | **自带驱动版**：内置 NVIDIA 580.142 安装器，可离线安装驱动；功能同标准版 v2.2.7 |
 | v2.2.6 | `fn-nvidia-shim-2.2.6.fpk` | 42,308 B | `26aa1be3a7f0c32ad80e726d28043cea` | 标准版：修复 **HEVC 4:4:4（Rext）片源播放 40 秒超时失败**（识别 Vulkan 着色器解码流水线，不抢其帧上下文/不改写其滤镜链） |
 | v2.2.6 | `fn-nvidia-shim-with-driver-2.2.6.fpk` | 396,607,585 B（约 378 MB） | `e897a9918eda68e958ff4c9d4f4a8f31` | **自带驱动版**：内置 NVIDIA 580.142 安装器，可离线安装驱动；功能同标准版 v2.2.6 |
 | v2.2.5 | `fn-nvidia-shim-2.2.5.fpk` | 41,984 B | `254dde2a43880ee334416fe7738b404b` | 标准版：修复**软解 + 位图字幕、宽度非 32 对齐（如 720）片源右侧绿色竖条**（SWO 输出由 nv12 改为 yuv420p）；字幕烧录与硬解路径回归正常 |
@@ -78,7 +80,8 @@ mediasrv 的 NVIDIA 转码滤镜链模板基于 Vulkan（`scale_vulkan=...:tonem
 - **修复层**：payload 是否存在、`.so` 是否部署、drop-in 是否有效（含快速启动环境变量 `HOME=/root`、`CUDA_CACHE_PATH`）、GPU 内核缓存是否已预热、mediasrv 进程 `/proc/<pid>/maps` 是否已加载 `fnnv_shim.so`
 - **CPU 软解兜底**：读取 `/usr/trim/etc/mediasrv.conf` 的 `cpu.allowDecoding`（安装钩子自动置 `true`，面板可切换 `POST /api/cpu/enable|disable`，优先走 mediasrv 自身 `media.cpuSetting` 接口，服务未启动时才兜底直写配置）
 - **日志**：本次启动以来的 `errno -12` / `abort` / transfer 等错误
-- **结论优先级**：环境不支持 → 无 NVIDIA 显卡 → 驱动未就绪 → 需要修补 → 修复层不完整 → 已生效
+- **GPU 选择序列**：通过 `/var/run/mediasrv.socket` 的 `media.gpuInfo` 读取设备真实 `sequence`，与 `/usr/trim/etc/mediasrv.conf` 的 `gpu.selectedGpuSequence`、`gpu.enable`、`selectedGpuList` 比对（4 秒缓存，不拖慢面板）；不一致即判定 `gpu_sequence` 并支持一键修正
+- **结论优先级**：环境不支持 → 无 NVIDIA 显卡 → 驱动未就绪 → **GPU 选择序列不匹配** → 需要修补 → 修复层不完整 → 已生效
 
 ### 界面 API（JSON）
 
@@ -91,6 +94,7 @@ mediasrv 的 NVIDIA 转码滤镜链模板基于 Vulkan（`scale_vulkan=...:tonem
 | POST | `/api/prewarm` | 预热 GPU 内核缓存（仅一次，约 15 秒；已预热时 0.5 秒返回） |
 | POST | `/api/cpu/enable` | 开启 CPU 软解兜底（`cpu.allowDecoding=true`） |
 | POST | `/api/cpu/disable` | 关闭 CPU 软解兜底 |
+| POST | `/api/gpu/sequence/fix` | 修正 mediasrv `gpu.selectedGpuSequence` / `gpu.enable` 不匹配（备份配置 → 停服 → 写配置 → 起服 → 校验日志 `gpu enable: true, selected sequence list: [N]`） |
 | POST | `/api/driver/install` | 安装显卡驱动（有内置驱动优先离线安装，否则装 `Nvidia-Driver-580`） |
 | POST | `/api/driver/repair` | 用 `nvidia-runtime-switch 580` 修复驱动并恢复服务 |
 | GET | `/api/task?id=<id>` | 查询任务状态与实时日志 |
@@ -202,6 +206,22 @@ mediasrv 的 NVIDIA 转码滤镜链模板基于 Vulkan（`scale_vulkan=...:tonem
 | 全新安装 2.2.5 | CPU 软解兜底自动开启；`payload md5 = active md5 = 133d6974…`，`stale=false`，结论 `patched` |
 | 后端 mock 测试 | 10 项全过 |
 
+### GPU 选择序列（selectedGpuSequence）不匹配修复实测（v2.2.7，Quadro P620）
+
+**问题**：驱动 580.142、`nvidia-smi`、`h264_nvenc`/`hevc_nvenc` 全部正常，修复层判定也是 `patched`，但播放始终软解。mediasrv 启动日志为 `gpu enable: false`；`media.gpuInfo` 返回设备 `sequence: 1`、`working: true`、`state: 2`，而 `/usr/trim/etc/mediasrv.conf` 里是 `gpu.selectedGpuSequence: 0`、`gpu.enable: false` —— mediasrv 用 `selectedGpuSequence` 去索引设备列表，得到 `selected sequence list: []`，随后把 `gpu.enable` 强制改回 `false` 并落盘。
+
+**修复**：面板点「修正 GPU 序列」→ 备份 `mediasrv.conf` → 停 mediasrv → 写入 `gpu.enable=true`、`gpu.selectedGpuSequence=1` → 启动服务。服务随后自行回写完整列表：
+
+```json
+{"cpu":{"allowDecoding":true},"cache":"/vol1/mediasrv.transcode",
+ "gpu":{"enable":true,"selectedGpuSequence":1,
+        "selectedGpuList":[{"sequence":1,"vendorId":4318,"deviceId":7350}]}}
+```
+
+日志确认 `gpu enable: true, selected sequence list: [1]`；播放 4K HEVC 10bit + Dolby Profile 7 时 `nvidia-smi pmon` 记录 `mediasrv` 进程 `enc` 峰值 99%、`dec` 峰值 41%、framebuffer 732 MB。
+
+**结论**：驱动、内核模块、NVENC/NVDEC、VA-API、container toolkit 均不是根因。VA-API（`nvidia-vaapi-driver` + `LIBVA_WRAP`/`LIBVA_DRIVER_NAME`）实测为可选增强且已全部回滚，唯一决定性变量是 `gpu.selectedGpuSequence` 与设备 `sequence` 是否匹配。
+
 ### HEVC 4:4:4（Rext）片源播放超时修复实测（v2.2.6，Quadro P620）
 
 **问题**：《世纪末救世主传说 北斗神拳》S01E01（HEVC Rext `yuv444p10le` 976×720，AC3 双音轨）点击播放 40 秒后失败：`[main] receive_from_worker timeout 40000 ms` → `neSend error, errno=-1`，`getPlayLink` 返回 `errno 4096`。mediasrv 日志：`CUDA decode capability unsupported: codec=hevc pixel_format=yuv444p10le` → `NVIDIA HEVC Rext pipeline: Vulkan shader decode -> NVENC encode`。
@@ -275,7 +295,7 @@ up.py                           SSH 上传并执行命令的部署小工具（�
 # 1) 修复层 shim（产物写入 fpk/app/bin/fnnv_shim.so）
 ./tools/build_shim.sh              # 或 USE_DOCKER=1 ./tools/build_shim.sh
 
-# 2) 标准版 fpk（版本取 fpk/manifest，当前 2.2.6）
+# 2) 标准版 fpk（版本取 fpk/manifest，当前 2.2.7）
 python tools/pack_fpk.py --out fn-nvidia-shim.fpk
 
 # 3) 自带驱动版（在 NAS 或任何有 580.142.run 的 Linux 环境）
@@ -298,6 +318,10 @@ MIT，见 [LICENSE](LICENSE)。
 
 ## 更新记录
 
+- **2.2.7（2027-01-01）** 修复「驱动与 NVENC/NVDEC 全部正常、修复层 `patched` 却始终不硬解」：mediasrv 的 GPU 选择序列与 `media.gpuInfo` 返回的设备 `sequence` 不一致，服务解析出 `selected sequence list: []` 后把 `gpu.enable` 强制改回 `false` 并落盘：
+  1. `app.py`：新增 `_gpu_selection_state()`（`media.gpuInfo` + `mediasrv.conf` 比对，4 秒缓存）、`POST /api/gpu/sequence/fix`（备份 → 停服 → 写 `gpu.enable` / `gpu.selectedGpuSequence` → 起服 → 校验日志与 `media.gpuInfo`）、安装/升级钩子 `--ensure-gpu-sequence` 自动校准，读不到 socket 时自动拉起 mediasrv 重试。
+  2. 面板：显卡卡片新增「GPU 选择序列」状态行、状态块与「修正 GPU 序列」按钮；判定码 `gpu_sequence` 优先级高于 `patched`，不再误报「修复层已生效」。
+  3. 回归：P620 播放 4K HEVC 10bit + Dolby Profile 7 时 `nvidia-smi pmon` 显示 mediasrv `enc` 峰值 99% / `dec` 峰值 41%；修正后 `gpu enable: true, selected sequence list: [1]` 稳定复现。
 - **2.2.6（2026-12-21）** 修复 HEVC 4:4:4（Rext）片源播放 40 秒超时失败：
   1. `fnnv_shim.c`：通过调用者模块识别 FFmpeg Vulkan 着色器解码器（`hevc_vulkan_shader`）的帧上下文，保留 Vulkan 设备与原始 Vulkan 滤镜链，不再强换 CUDA。
   2. 回归：北斗神拳 HEVC 4:4:4 正常出片（659 KB 分片、hevc Main 10 976×720、NVENC 活跃）；4K HDR+PGS/无字幕、Hi10P+DVD 字幕/无字幕全部正常；全新安装 2.2.6 自动开启 CPU 软解兜底。

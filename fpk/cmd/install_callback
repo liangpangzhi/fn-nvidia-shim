@@ -46,5 +46,15 @@ if [ -n "$CPU_OUT" ]; then
 else
     echo "$TAG WARN: could not auto-enable CPU decoding fallback (enable it in the panel)"
 fi
-echo "$TAG OK: Web UI ready (desktop icon / app center open / port 18080); CPU decode fallback enabled; shim not applied automatically"
+
+# Align mediasrv GPU selection (gpu.selectedGpuSequence) with the real device
+# sequence. A leftover value makes mediasrv log "selected sequence list: []"
+# and force gpu.enable=false, so a healthy GPU stays unused (2.2.7).
+GPU_OUT="$("$PY" "$TARGET/server/app.py" --ensure-gpu-sequence 2>&1 | tail -n 1)"
+if [ -n "$GPU_OUT" ]; then
+    echo "$GPU_OUT"
+else
+    echo "$TAG WARN: could not verify mediasrv GPU selection sequence (fix it in the panel)"
+fi
+echo "$TAG OK: Web UI ready (desktop icon / app center open / port 18080); CPU decode fallback enabled; GPU selection sequence checked; shim not applied automatically"
 exit 0

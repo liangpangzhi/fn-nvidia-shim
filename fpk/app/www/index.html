@@ -194,6 +194,7 @@
       <div class="row"><span class="k">驱动状态</span><span class="v" id="driverStatus">—</span></div>
       <div class="row"><span class="k">驱动应用</span><span class="v" id="driverApp">—</span></div>
       <div class="row"><span class="k">内置驱动</span><span class="v" id="drvBundled">—</span></div>
+      <div class="row"><span class="k">GPU 选择序列</span><span class="v" id="gpuSeq">—</span></div>
       <div class="card-actions" id="gpuActions"></div>
     </section>
 
@@ -216,6 +217,7 @@
         <div class="fchip" id="chipLoaded"><span class="mark">?</span><span>进程已加载</span></div>
         <div class="fchip" id="chipCache"><span class="mark">?</span><span>GPU 内核缓存</span></div>
         <div class="fchip" id="chipCpu"><span class="mark">?</span><span>CPU 软解兜底</span></div>
+        <div class="fchip" id="chipSeq"><span class="mark">?</span><span>GPU 选择序列</span></div>
       </div>
       <div class="card-actions" id="shimActions"></div>
     </section>
@@ -245,7 +247,7 @@
 
   <footer>
     <div>访问地址：<code id="uiUrl">http://&lt;NAS-IP&gt;:18080</code> · 所有操作仅在本机执行，不会上传任何数据。</div>
-    <div>提示：安装后会自动开启「允许 CPU 解码（软解兜底）」，不修改飞牛影音其他配置；需先「检测」确认需要修补，再手动点击「启动修补」；随时可「停止修补并还原」。</div>
+    <div>提示：安装后会自动开启「允许 CPU 解码（软解兜底）」，并校准飞牛影音的 GPU 选择序列（gpu.selectedGpuSequence）；需先「检测」确认需要修补，再手动点击「启动修补」；随时可「停止修补并还原」。</div>
   </footer>
 </div>
 <div class="toast" id="toast"></div>
@@ -293,7 +295,7 @@
     el.querySelector("span:last-child").textContent = text;
   }
 
-  function renderChips(shim, cpu) {
+  function renderChips(shim, cpu, sel) {
     setChip($("chipPayload"), shim.payload_exists ? "yes" : "no",
       shim.payload_exists ? "✓" : "–", "修复文件（payload）" + (shim.payload_exists ? "" : " 缺失"));
     setChip($("chipActive"), shim.stale ? "warn" : (shim.active_exists ? "yes" : "no"),
@@ -320,6 +322,15 @@
       setChip($("chipCpu"), "yes", "✓", "CPU 软解兜底已开启");
     } else {
       setChip($("chipCpu"), "warn", "!", "CPU 软解兜底未开启");
+    }
+    if (sel && sel.available) {
+      if (sel.needed) {
+        setChip($("chipSeq"), "warn", "!", "GPU 选择序列不匹配");
+      } else {
+        setChip($("chipSeq"), "yes", "✓", "GPU 选择序列已匹配（" + (sel.expected_sequence) + "）");
+      }
+    } else {
+      setChip($("chipSeq"), "no", "–", "GPU 选择序列（未读取）");
     }
   }
 
@@ -363,6 +374,10 @@
     if (v.can_prewarm) {
       addBtn(va, "预热加速（约 15 秒，仅一次）", "btn-ghost", "/api/prewarm", busyOff);
       addBtn(sa, "预热加速", "btn-ghost btn-sm", "/api/prewarm", busyOff);
+    }
+    if (v.can_fix_gpu) {
+      addBtn(va, "修正 GPU 序列（重启影音服务）", "btn-primary", "/api/gpu/sequence/fix", busyOff);
+      addBtn(ga, "修正序列", "btn-primary btn-sm", "/api/gpu/sequence/fix", busyOff);
     }
     if (v.can_cpu_enable) {
       if (v.code === "patched") addBtn(va, "允许 CPU 解码（软解兜底）", "btn-ghost", "/api/cpu/enable", busyOff);
@@ -417,7 +432,19 @@
     $("cpuAllow").innerHTML = cpu.allow_decoding
       ? '<span class="ok">已开启（NVDEC 不支持的片源自动软解）</span>'
       : '<span class="warn">未开启（H.264 10-bit 等片源会播放失败）</span>';
-    renderChips(shim, cpu);
+    var sel = s.gpu_selection || {};
+    var seqTxt;
+    if (!sel.available) {
+      seqTxt = '<span class="dim">' + esc(sel.error || "mediasrv 未响应，无法读取") + '</span>';
+    } else if (sel.needed) {
+      seqTxt = '<span class="bad">不匹配（配置 '
+        + esc(sel.configured_sequence === null || sel.configured_sequence === undefined ? "未设置" : sel.configured_sequence)
+        + " / 实际 " + esc(sel.expected_sequence) + "，gpu.enable=" + (sel.configured_enable ? "true" : "false") + '）</span>';
+    } else {
+      seqTxt = '<span class="ok">已匹配（sequence ' + esc(sel.expected_sequence) + '，GPU 已启用）</span>';
+    }
+    $("gpuSeq").innerHTML = seqTxt;
+    renderChips(shim, cpu, sel);
 
     // logs
     var lg = s.logs || {};
@@ -432,8 +459,8 @@
     }
 
     // verdict
-    var tones = { patched: "good", needs_repair: "warn", incomplete: "warn", driver_required: "danger", no_gpu: "neutral", unsupported: "neutral" };
-    var icons = { patched: "✓", needs_repair: "!", incomplete: "!", driver_required: "!", no_gpu: "i", unsupported: "i" };
+    var tones = { patched: "good", needs_repair: "warn", incomplete: "warn", gpu_sequence: "danger", driver_required: "danger", no_gpu: "neutral", unsupported: "neutral" };
+    var icons = { patched: "✓", needs_repair: "!", incomplete: "!", gpu_sequence: "!", driver_required: "!", no_gpu: "i", unsupported: "i" };
     var vd = $("verdict");
     vd.className = "verdict " + (tones[v.code] || "neutral");
     $("vIcon").textContent = icons[v.code] || "…";
@@ -458,6 +485,13 @@
       ["systemd drop-in", shim.dropin_exists ? shim.dropin_path + (shim.dropin_ok ? " (有效)" : " (内容异常或为旧版)") : "未配置"],
       ["快速启动环境", shim.dropin_fast_start ? "已启用（HOME + CUDA_CACHE_PATH）" : "未启用"],
       ["GPU 内核缓存", (cc.exists ? cc.dir : (cc.dir || "未创建")) + " · 条目 " + (cc.entries || 0) + (cc.warm ? " · 已预热" : " · 未预热")],
+      ["GPU 选择序列", !sel.available
+        ? ("无法读取：" + (sel.error || ""))
+        : ("配置 " + String(sel.configured_sequence) + " / 实际 " + String(sel.expected_sequence)
+           + (sel.needed ? " · 需要修正" : " · 正常")
+           + " · gpu.enable=" + (sel.configured_enable ? "true" : "false")
+           + " · mediasrv enable=" + String(sel.mediasrv_enable)
+           + " · selectedGpuList=" + JSON.stringify(sel.selected_list || []))],
       ["CPU 软解兜底", (cpu.allow_decoding ? "已开启（cpu.allowDecoding=true）" : "未开启（cpu.allowDecoding=false）") + " · " + (cpu.conf_path || "")],
       ["进程加载修复层", shim.process_check_skipped ? "未校验（非 /proc 环境）" : (shim.process_loaded ? "是" : "否")],
       ["本次启动错误数", String(lg.session_error_count || 0)]

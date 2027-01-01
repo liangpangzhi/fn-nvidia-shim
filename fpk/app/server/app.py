@@ -11,6 +11,8 @@ Serves the management page and exposes a small JSON API:
   POST /api/prewarm           pre-compile the CUDA filter kernels into the cache
   POST /api/cpu/enable        allow mediasrv CPU (software) decoding fallback
   POST /api/cpu/disable       disallow CPU decoding fallback
+  POST /api/gpu/sequence/fix  rewrite mediasrv gpu.selectedGpuSequence
+                              when it no longer matches the real GPU
   POST /api/driver/install    install the correct NVIDIA driver app
   POST /api/driver/repair     re-select the 580 driver runtime (repair)
   GET  /api/task?id=...
@@ -36,7 +38,7 @@ import socket
 import socketserver
 
 APP_NAME = "fn-nvidia-shim"
-APP_VERSION = "2.2.6"
+APP_VERSION = "2.2.7"
 UI_DIR = os.path.dirname(os.path.abspath(__file__))
 
 ROOT = os.environ.get("FNV_ROOT", "").rstrip("/\\")
@@ -373,6 +375,195 @@ def _cpu_decode_state():
     }
 
 
+# ---------------------------------------------------------------- gpu select
+# 飞牛影音 keeps its own GPU selection in /usr/trim/etc/mediasrv.conf:
+#   gpu.enable, gpu.selectedGpuSequence, gpu.selectedGpuList
+# mediasrv feeds selectedGpuSequence into its device list taken from
+# media.gpuInfo.  When the stored value no longer matches the real device
+# "sequence" (e.g. a leftover 0 while the only GPU reports 1) the service logs
+# "selected sequence list: []", force-writes gpu.enable=false back to disk and
+# silently stops using the GPU - with a perfectly healthy driver, NVENC and
+# NVDEC.  Nothing in the shim layer can fix that, so 2.2.7 detects and repairs
+# the selection itself.
+_GPU_INFO_CACHE = {"t": 0.0, "data": None}
+GPU_INFO_TTL = 4.0
+
+
+def _gpu_conf_state():
+    """gpu section of mediasrv.conf (enable / selectedGpuSequence / list)."""
+    exists = os.path.isfile(MEDIASRV_CONF)
+    gpu = {}
+    if exists:
+        try:
+            conf = json.loads(read_text(MEDIASRV_CONF) or "{}")
+            if isinstance(conf, dict) and isinstance(conf.get("gpu"), dict):
+                gpu = conf["gpu"]
+        except Exception:
+            gpu = {}
+    sel = gpu.get("selectedGpuSequence", None)
+    try:
+        sel = int(sel)
+    except Exception:
+        sel = None
+    return {
+        "conf_path": MEDIASRV_CONF,
+        "conf_exists": exists,
+        "enable": bool(gpu.get("enable", False)),
+        "selected_sequence": sel,
+        "selected_list": gpu.get("selectedGpuList") or [],
+    }
+
+
+def _gpu_info_live(timeout=8, use_cache=True):
+    """Ask mediasrv (media.gpuInfo) which GPU devices it actually sees."""
+    now = time.time()
+    if use_cache and _GPU_INFO_CACHE["data"] is not None and now - _GPU_INFO_CACHE["t"] < GPU_INFO_TTL:
+        return _GPU_INFO_CACHE["data"]
+    info = {"ok": False, "devices": [], "selected_sequence": None,
+            "enable": None, "error": ""}
+    ok, raw = _mediasrv_request({"req": "media.gpuInfo"}, timeout=timeout)
+    if not ok:
+        info["error"] = raw
+    else:
+        try:
+            resp = json.loads(raw)
+        except Exception:
+            resp = None
+            info["error"] = "media.gpuInfo 响应解析失败：%s" % raw[:160]
+        if isinstance(resp, dict):
+            if resp.get("result") not in (None, "succ"):
+                info["error"] = "mediasrv 返回：%s" % raw[:160]
+            else:
+                devs = []
+                for item in (resp.get("gpu") or []):
+                    if not isinstance(item, dict):
+                        continue
+                    try:
+                        seq = int(item.get("sequence"))
+                    except Exception:
+                        seq = None
+                    devs.append({
+                        "sequence": seq,
+                        "model": str(item.get("model") or ""),
+                        "working": bool(item.get("working", False)),
+                        "state": item.get("state"),
+                        "reason": item.get("reason"),
+                    })
+                info["devices"] = devs
+                info["ok"] = True
+                try:
+                    info["selected_sequence"] = int(resp.get("selectedSequence"))
+                except Exception:
+                    info["selected_sequence"] = None
+                info["enable"] = bool(resp.get("enable", False))
+        elif resp is not None:
+            info["error"] = "media.gpuInfo 响应格式异常：%s" % raw[:160]
+    _GPU_INFO_CACHE["t"] = time.time()
+    _GPU_INFO_CACHE["data"] = info
+    return info
+
+
+def _gpu_selection_state():
+    """Compare mediasrv.conf gpu selection with the live device sequence."""
+    conf = _gpu_conf_state()
+    live = _gpu_info_live()
+    state = {
+        "available": bool(live["ok"]),
+        "error": live["error"],
+        "devices": live["devices"],
+        "expected_sequence": None,
+        "configured_sequence": conf["selected_sequence"],
+        "configured_enable": conf["enable"],
+        "selected_list": conf["selected_list"],
+        "mediasrv_enable": live["enable"],
+        "mediasrv_selected_sequence": live["selected_sequence"],
+        "conf_path": conf["conf_path"],
+        "mismatch": False,
+        "needed": False,
+        "reason": "",
+    }
+    if not live["ok"]:
+        state["reason"] = live["error"] or "mediasrv 未响应 media.gpuInfo"
+        return state
+    target = None
+    for dev in live["devices"]:
+        if dev["working"] and dev["sequence"] is not None:
+            target = dev["sequence"]
+            break
+    if target is None:
+        for dev in live["devices"]:
+            if dev["sequence"] is not None:
+                target = dev["sequence"]
+                break
+    state["expected_sequence"] = target
+    if target is None:
+        state["reason"] = "mediasrv 未上报可用的 GPU 设备（驱动或服务未就绪）"
+        return state
+    listed = []
+    for item in conf["selected_list"]:
+        if isinstance(item, dict):
+            try:
+                listed.append(int(item.get("sequence")))
+            except Exception:
+                pass
+    mismatch = (
+        conf["selected_sequence"] is None
+        or conf["selected_sequence"] != target
+        or (bool(listed) and target not in listed)
+    )
+    disabled = (not conf["enable"]) or (live["enable"] is False)
+    state["mismatch"] = bool(mismatch)
+    state["needed"] = bool(mismatch or disabled)
+    if conf["selected_sequence"] is None:
+        state["reason"] = "配置未设置 gpu.selectedGpuSequence（设备实际 sequence=%s）" % target
+    elif conf["selected_sequence"] != target:
+        state["reason"] = "配置 gpu.selectedGpuSequence=%s 与设备实际 sequence=%s 不一致" % (
+            conf["selected_sequence"], target)
+    elif listed and target not in listed:
+        state["reason"] = "gpu.selectedGpuList（%s）不含设备实际 sequence=%s" % (
+            ",".join(str(x) for x in listed), target)
+    elif disabled:
+        state["reason"] = "GPU 未启用（gpu.enable=false），但设备 sequence=%s 可用" % target
+    return state
+
+
+def _write_gpu_selection_conf(sequence):
+    """Back mediasrv.conf up, then set gpu.enable + gpu.selectedGpuSequence."""
+    import shutil as _shutil
+    backup = ""
+    conf = {}
+    if os.path.isfile(MEDIASRV_CONF):
+        try:
+            conf = json.loads(read_text(MEDIASRV_CONF) or "{}")
+        except Exception:
+            conf = {}
+        try:
+            backup = MEDIASRV_CONF + ".fnnv.%s.bak" % datetime.now().strftime("%Y%m%d%H%M%S")
+            _shutil.copy2(MEDIASRV_CONF, backup)
+        except Exception:
+            backup = ""
+    if not isinstance(conf, dict):
+        conf = {}
+    gpu = conf.get("gpu")
+    if not isinstance(gpu, dict):
+        gpu = {}
+        conf["gpu"] = gpu
+    gpu["enable"] = True
+    gpu["selectedGpuSequence"] = int(sequence)
+    # mediasrv rebuilds the full list itself once the sequence resolves
+    gpu.pop("selectedGpuList", None)
+    try:
+        os.makedirs(os.path.dirname(MEDIASRV_CONF), exist_ok=True)
+        tmp = MEDIASRV_CONF + ".fnnv.tmp"
+        with open(tmp, "w", encoding="utf-8", newline="") as f:
+            f.write(json.dumps(conf, ensure_ascii=False, separators=(",", ":")))
+        os.replace(tmp, MEDIASRV_CONF)
+    except Exception:
+        return backup
+    _GPU_INFO_CACHE["data"] = None
+    return backup
+
+
 def _mediasrv_request(payload, timeout=10):
     """POST a JSON request to mediasrv's unix socket; returns (ok, raw)."""
     import http.client
@@ -580,6 +771,14 @@ def detect():
 
     logs = _session_errors()
     cpu = _cpu_decode_state()
+    sel = _gpu_selection_state() if gpu["found"] else {
+        "available": False, "error": "未检测到 NVIDIA 显卡", "devices": [],
+        "expected_sequence": None, "configured_sequence": None,
+        "configured_enable": False, "selected_list": [],
+        "mediasrv_enable": None, "mediasrv_selected_sequence": None,
+        "conf_path": MEDIASRV_CONF, "mismatch": False, "needed": False,
+        "reason": "未检测到 NVIDIA 显卡",
+    }
 
     # ---- verdict ------------------------------------------------------
     ver = {
@@ -588,6 +787,7 @@ def detect():
         "can_prewarm": False,
         "can_cpu_enable": False, "can_cpu_disable": False,
         "can_driver_install": False, "can_driver_repair": False,
+        "can_fix_gpu": False,
     }
     if not mediasrv["exists"]:
         ver.update(code="unsupported", title="不适用",
@@ -604,7 +804,17 @@ def detect():
                    can_driver_repair=(d_action == "repair"))
     else:
         # GPU + driver ready
-        if shim["dropin_ok"] and shim["active_exists"] and loaded is not False and not stale:
+        shim_ready = bool(shim["dropin_ok"] and shim["active_exists"]
+                          and loaded is not False and not stale)
+        if sel["needed"]:
+            ver.update(code="gpu_sequence", title="GPU 选择序列不匹配，硬解不会生效",
+                       message=sel["reason"] + "。飞牛影音启动时匹配不到该设备，会把 gpu.enable 强制改回 false，"
+                               "驱动与 NVENC/NVDEC 都正常也照样不硬解。点击“修正 GPU 序列”自动改为实际 sequence 并重启影音服务。",
+                       can_fix_gpu=True,
+                       repair_needed=(not shim_ready), can_apply=(not shim_ready),
+                       can_restore=bool(shim["dropin_ok"] or shim["active_exists"]),
+                       can_prewarm=bool(shim_ready and not cache["warm"]))
+        elif shim_ready:
             if cache["warm"]:
                 fast_msg = "GPU 内核缓存已就绪，点击播放约 1 秒即可开始硬解/硬编。"
             else:
@@ -652,6 +862,7 @@ def detect():
         "mediasrv": mediasrv,
         "shim": shim,
         "cpu": cpu,
+        "gpu_selection": sel,
         "logs": logs,
         "verdict": ver,
     }
@@ -888,6 +1099,54 @@ def action_cpu_disable(t):
         raise RuntimeError("关闭 CPU 软解兜底失败：%s" % msg)
 
 
+def action_gpu_fix(t):
+    """Rewrite gpu.selectedGpuSequence / gpu.enable, then restart mediasrv."""
+    before = _gpu_selection_state()
+    t.add("读取 mediasrv GPU 信息（media.gpuInfo）：%s" % (
+        "成功" if before["available"] else (before["error"] or "失败")))
+    for dev in before["devices"]:
+        t.add("  设备 sequence=%s %s working=%s state=%s reason=%s" % (
+            dev["sequence"], dev["model"], "是" if dev["working"] else "否",
+            dev["state"], dev["reason"]))
+    if not before["available"]:
+        raise RuntimeError("无法从 mediasrv 获取 GPU 信息：%s（请确认飞牛影音服务正在运行）"
+                           % (before["error"] or "服务未响应"))
+    target = before["expected_sequence"]
+    if target is None:
+        raise RuntimeError("mediasrv 未上报可用的 NVIDIA GPU，请先确认驱动正常（nvidia-smi 可用）")
+    if not before["needed"]:
+        t.add("GPU 选择序列已正确（sequence=%s，gpu.enable 已开启），无需修正" % target)
+        return
+    t.add("修正 GPU 选择：gpu.enable=true，gpu.selectedGpuSequence=%s（原配置 sequence=%s，enable=%s）" % (
+        target, before["configured_sequence"], "true" if before["configured_enable"] else "false"))
+    rc, out, err = sh("systemctl stop mediasrv", timeout=90)
+    t.add("systemctl stop mediasrv -> rc=%s" % rc)
+    backup = _write_gpu_selection_conf(target)
+    t.add("已备份原配置：%s" % backup if backup else "原配置未能备份（文件不存在或不可读）")
+    t.add("已写入配置：%s（服务启动后自动补全 selectedGpuList）" % MEDIASRV_CONF)
+    rc, out, err = sh("systemctl start mediasrv", timeout=90)
+    t.add("systemctl start mediasrv -> rc=%s" % rc)
+    _wait_mediasrv(t, expect_loaded=bool(os.path.isfile(DROPIN)), timeout=16)
+    hit = False
+    for _ in range(40):
+        tail = read_text(MEDIASRV_LOG, limit=40000)
+        if re.search(r"gpu enable: true, selected sequence list: \[[^\]]*%d" % target, tail):
+            hit = True
+            break
+        if re.search(r"gpu enable: false", tail):
+            break
+        time.sleep(0.5)
+    if hit:
+        t.add("mediasrv 日志确认：gpu enable: true, selected sequence list 含 %s" % target)
+    after = _gpu_selection_state()
+    if after["available"]:
+        t.add("复查 media.gpuInfo：enable=%s，selectedSequence=%s" % (
+            after["mediasrv_enable"], after["mediasrv_selected_sequence"]))
+    if after["needed"]:
+        raise RuntimeError("GPU 序列修正后仍未生效：%s" % (after["reason"] or "配置未生效"))
+    t.add("GPU 已启用：飞牛影音将使用 NVIDIA 硬件解码/编码（播放时 nvidia-smi 可见 mediasrv 占用）")
+
+
 def _start_core_services(t):
     for svc in ("resmon_service", "mediasrv"):
         rc, out, err = sh("systemctl start %s" % svc, timeout=30)
@@ -1098,6 +1357,7 @@ class Handler(BaseHTTPRequestHandler):
             "/api/cpu/disable": ("cpu_disable", action_cpu_disable),
             "/api/driver/install": ("driver_install", action_driver_install),
             "/api/driver/repair": ("driver_repair", action_driver_repair),
+            "/api/gpu/sequence/fix": ("gpu_seq_fix", action_gpu_fix),
         }
         item = routes.get(_strip_prefix(parsed.path))
         if not item:
@@ -1173,6 +1433,49 @@ def main():
         pass
 
 
+def cli_ensure_gpu_sequence():
+    """Called by install/upgrade hooks: align gpu.selectedGpuSequence."""
+    state = _gpu_selection_state()
+    if not state["available"] and not os.environ.get("FNV_MOCK_FILE"):
+        # mediasrv may still be starting: start it and retry for a few seconds
+        try:
+            sh("systemctl start mediasrv.service", timeout=30)
+        except Exception:
+            pass
+        for _ in range(12):
+            if os.path.exists(MEDIASRV_SOCKET):
+                state = _gpu_selection_state()
+                if state["available"]:
+                    break
+            time.sleep(0.5)
+    if not state["available"]:
+        print("[fn-nvidia-shim] WARN: 读取 mediasrv GPU 信息失败（%s），可稍后在面板点“修正 GPU 序列”"
+              % (state["error"] or "服务未响应"))
+        return 1
+    target = state["expected_sequence"]
+    if target is None:
+        print("[fn-nvidia-shim] WARN: mediasrv 未上报可用 GPU，跳过 GPU 选择序列检查")
+        return 1
+    if not state["needed"]:
+        print("[fn-nvidia-shim] GPU 选择序列已正确（sequence=%s，gpu.enable=true）" % target)
+        return 0
+    backup = _write_gpu_selection_conf(target)
+    print("[fn-nvidia-shim] 已修正 GPU 选择序列 -> %s（原 sequence=%s；备份：%s）" % (
+        target, state["configured_sequence"], backup or "无"))
+    try:
+        sh("systemctl restart mediasrv.service", timeout=90)
+    except Exception:
+        pass
+    for _ in range(24):
+        time.sleep(0.5)
+        now = _gpu_selection_state()
+        if now["available"] and not now["needed"]:
+            print("[fn-nvidia-shim] GPU 选择序列修正已生效（sequence=%s）" % target)
+            return 0
+    print("[fn-nvidia-shim] WARN: GPU 选择序列修正尚未确认生效，请在面板中重新检测/修正")
+    return 1
+
+
 def cli_ensure_cpu_decode():
     """Called by install/upgrade hooks: auto-enable CPU fallback on install."""
     state = _cpu_decode_state()
@@ -1206,4 +1509,6 @@ def cli_ensure_cpu_decode():
 if __name__ == "__main__":
     if "--ensure-cpu-decode" in sys.argv[1:]:
         sys.exit(cli_ensure_cpu_decode())
+    if "--ensure-gpu-sequence" in sys.argv[1:]:
+        sys.exit(cli_ensure_gpu_sequence())
     main()
